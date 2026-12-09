@@ -91,6 +91,18 @@ macpro3 is now the default and only installed kernel; macpro2 removed.
 | Device plugged into a Thunderbolt port not detected | 0103 `device_set_wakeup_capable(false)` on `15ec` also disables runtime PME (`pci_dev_run_wake` needs `device_can_wakeup`). Controller in D3 with PME pending, never resumed | `fixes/system/90-titan-ridge-xhci-runtime-on.rules`. Proper fix: drop 0103, keep wake capable, set `power/wakeup=disabled` from a udev rule on `bind`; retest power-on after shutdown | Writing `power/control=on` enumerated the hub at once. Rule verified via `udevadm trigger`; boot unverified |
 | Userspace 86 s with a USB-C hub attached | Card reader LUN stuck in `sd` spin-up; `lvm2-monitor` (scans all block devices) waited 74 s until the hub was unplugged | `fixes/system/lvm-global-filter.conf` | `pvs` skips `sd*`; `vgchange --monitor y` 0.05 s. Boot unverified |
 
+## 7.3.8-macpro4 first boot (2026-12-09). Pass
+
+| Check | Result |
+|---|---|
+| Config | `ec_delay` 10, DRM panic `kmsg`, `DRM_AMD_DC_DCE=y`, `INTEL_TDX_HOST` off |
+| Network, Bluetooth, fans | DHCP on `enp3s0`; hci0 up; `macpro-thermald` 4 fans, 10 sources; `/boot/efi` mounted |
+| Boot | No oops, no failed units. Kernel 7.2 s, initrd 6.6 s, `graphical.target` at 10.6 s |
+| Warnings | Same counts as macpro3: EC `AE_TIME` x22, AER `UnsupReq`/`ACSViol` x46 lines on Titan Ridge `15ea` ports, amdgpu `dc_helper.c:53` on DCE 11.2 (`DC_DCE=y` does not change it), one DMAR fault from AQC107 `03:00.0`, early W^X (ITS thunk) |
+| One-off | `geoclue.service` start timeout (45 s) after chrony stepped the clock -74.7 s; starts by hand. Not kernel related |
+
+macpro4 is now the default; macpro3 stays installed as fallback.
+
 ## Fans
 
 - Map: F0 rear blower (RAM, PSU, flash); F1 W6900X; F2 580X; F3 CPU.
