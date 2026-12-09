@@ -5,7 +5,7 @@
 # Needs: rpm-build bc flex bison dwarves elfutils-libelf-devel elfutils-devel
 #        openssl-devel ncurses-devel perl zstd ccache
 set -euo pipefail
-KVER=7.3.4
+KVER=7.3.8
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=${1:-$PWD/build}
 mkdir -p "$W" && cd "$W"

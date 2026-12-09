@@ -20,7 +20,6 @@
 4003-HID-apple-ignore-the-trackpad-on-T2-Macs.patch
 4004-HID-magicmouse-Add-support-for-trackpads-found-on-T2.patch
 5001-HID-appletb-kbd-add-option-to-switch-default-layer-o.patch
-5002-drm-appletbdrm-Add-suspend-and-resume-support.patch
 7001-drm-i915-fbdev-Discard-BIOS-framebuffers-exceeding-h.patch
 7003-amdgpu-add-support-for-5K.patch
 8001-Add-APFS-driver.patch
@@ -30,6 +29,5 @@
 9003-Bluetooth-Enable-internal-controller-on-MacPro7-1.patch
 9003-PATCH-wireless-next-v2-wifi-brcmfmac-Improve-D3-substate-entering-timeout-handling.patch
 9004-t2fanrd.patch
-9005-wifi-brcmfmac-map-msgbuf-RX-packet-IDs-bidirectional.patch
 9006-PATCH-wifi-brcmfmac-keep-ARP-and-ND-offload-off-on-the-BCM4364.patch
 9007-wifi-brcmfmac-pcie-make-the-antenna-SKU-check-optional-on-BCM4364-3.patch
