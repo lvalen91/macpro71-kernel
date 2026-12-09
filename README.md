@@ -29,7 +29,7 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
   - `DRM_PANIC_SCREEN=kmsg`
   - S3 debug options: see `docs/s3-debug.md`
 - Output: `kernel-7.3.8_macpro5-N.fc45.x86_64.rpm`
-- Status: macpro4 boots and runs all hardware on the Mac Pro 7,1 and is the installed default (2026-12-09); macpro5 adds 0105-0107; results in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming)
+- Status: macpro5 (0105-0107) boots and runs all hardware on the Mac Pro 7,1 and is the installed default (2026-12-09); results and USB-C port map in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming)
 
 ```
 ./kernel/build.sh

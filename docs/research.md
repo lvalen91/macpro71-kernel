@@ -112,7 +112,35 @@ macpro4 is now the default; macpro3 stays installed as fallback.
 | Cause | xHCI (`15ec`) resumes from D3cold without its bus number and sends LTR (`0x34000000 0x00000010`) or PM_PME (`0x30000000 0x00000018`) with requester ID 0000. The port has ACS `SrcValid+` (ACSViol) and LTR disabled (UnsupReq) |
 | Not possible | Enabling LTR: root port 13:00.0 has `DevCap2 LTR-` |
 | Unrelated | LKML "Disable AER for Titan Ridge 4C 2018" (T2 iMac correctable `BadDLLP`). Polaris 12:00.x config-read UR burst at ~15 s (present on 7.3.3) |
-| Fix | 0107: no `XHCI_DEFAULT_PM_RUNTIME_ALLOW` for `15ec` on MacPro7,1, so the controllers stay in D0; udev rule retired. Boot unverified |
+| Fix | 0107: no `XHCI_DEFAULT_PM_RUNTIME_ALLOW` for `15ec` on MacPro7,1, so the controllers stay in D0; udev rule retired. Verified on macpro5 (below) |
+
+## macpro5 first boot and USB-C ports (2026-12-09)
+
+| Check | Result |
+|---|---|
+| 0107 | 0 AER from Titan Ridge `15ea`/`15ec` (macpro4: one per downstream port). xHCI `runtime_suspended_time` 0 on all four |
+| 0105 | RTC 74 s fast at boot; chrony stepped -74.3 s; `rtc0` matched system time within 1 s two minutes later |
+| 0106 | `macsmc-rtc` uses CLKL, no errors (the retry path is intermittent, not proven) |
+| Warnings | EC `AE_TIME` x22, amdgpu `dc_helper.c:53` x1, Polaris/PLX AER burst at ~19 s (pre-existing). No DMAR fault this boot |
+| Boot | Kernel 7.2 s, `graphical.target` at 10.5 s. systemd "firmware" time is meaningless on warm reboots (TSC not reset) |
+| Hotplug | iPhone on all 8 USB-C ports: enumerates at 10 Gb/s, clean disconnect, 0 AER |
+
+USB-C port map (one Titan Ridge xHCI per port pair; USB 3 bus / USB 2 bus):
+
+| Port | xHCI | Bus | Root-hub port |
+|---|---|---|---|
+| Top left | `53:00.0` | 6 / 5 | 2 |
+| Top right | `53:00.0` | 6 / 5 | 1 |
+| Rear I/O card, upper | `19:00.0` | 4 / 3 | 1 |
+| Rear I/O card, lower | `19:00.0` | 4 / 3 | 2 |
+| W6900X port 1 (top) | `8d:00.0` | 8 / 7 | 1 |
+| W6900X port 2 | `8d:00.0` | 8 / 7 | 2 |
+| W6900X port 3 | `c7:00.0` | 10 / 9 | 1 |
+| W6900X port 4 (bottom) | `c7:00.0` | 10 / 9 | 2 |
+
+All four controllers sit behind the PEX8796 switch (`14:00.0`, downstream `15:09/0a/0d/0e.0`); the PCI path does not show which are on the MPX module. Bus numbers depend on probe order.
+
+macpro5 is now the default; macpro4 and macpro3 stay installed as fallbacks.
 
 ## Fans
 
