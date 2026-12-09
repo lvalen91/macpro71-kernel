@@ -17,20 +17,23 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
   - `0102` hwmon macsmc: return fan write errors (they were turned into success); fan control on by default on x86
   - `0103` PCI: Titan Ridge NHI/xHCI not wake-capable on MacPro7,1
   - `0104` (opt-in skip of the legacy EC) dropped in macpro3: the DSDT needs the EC region (see `docs/research.md`)
+  - `0105` x86/rtc: NTP sync writes `macsmc-rtc`, not CMOS, on T2 Macs (backport of the `rtc.c` hunk of t2 `8bd72a8`; T2-Debian-and-Ubuntu-Kernel#237)
+  - `0106` rtc-macsmc: latch `CLKL` again instead of returning `-EAGAIN` (T2-Debian-and-Ubuntu-Kernel#238)
+  - `0107` xhci-pci: Titan Ridge xHCI (`15ec`) stays out of runtime PM on MacPro7,1. A D3cold resume sends LTR/PME with requester ID 0000, logged as ACSViol + UnsupReq on the `15ea` port. Replaces `90-titan-ridge-xhci-runtime-on.rules`
 - Config (`kernel/config`), from the Fedora t2linux 7.3.3-310 config:
-  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro4`
+  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro5`
   - `X86_NATIVE_CPU=y`, `NR_CPUS=64`, Intel CPU support only
   - Off: `SENSORS_APPLESMC`, `APFS_FS`, `MACSMC_WDT`, Xen, Hyper-V, TDX (guest and host), VMware/VirtualBox guests, AMD-CPU drivers, laptop-vendor platform drivers, `SND_SOC`
   - Built in: `XFS_FS`, `AQTION` (AQC107), `NETCONSOLE`
   - Kept: all USB, Thunderbolt, PCI, storage, network, filesystem and GPU drivers (plug-in hardware)
   - `DRM_PANIC_SCREEN=kmsg`
   - S3 debug options: see `docs/s3-debug.md`
-- Output: `kernel-7.3.8_macpro4-N.fc45.x86_64.rpm`
-- Status: macpro3 boots and runs all hardware on the Mac Pro 7,1 and is the installed default (2026-11-16); results in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming)
+- Output: `kernel-7.3.8_macpro5-N.fc45.x86_64.rpm`
+- Status: macpro4 boots and runs all hardware on the Mac Pro 7,1 and is the installed default (2026-12-09); macpro5 adds 0105-0107; results in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming)
 
 ```
 ./kernel/build.sh
-sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro4-*.rpm
+sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro5-*.rpm
 ```
 
 Check before rebooting: the new loader entry has `iommu=nopt`, and the initramfs contains what the root needs. The build uses `-march=native`: build on the machine that runs it.
@@ -45,7 +48,7 @@ Check before rebooting: the new loader entry has `iommu=nopt`, and the initramfs
 | `fixes/system/91-enp3s0-no-assume.conf` | NetworkManager drop-in: run DHCP on `enp3s0` even though netconsole has already brought it up |
 | `fixes/system/modprobe.d/` | Fedora's autoload blacklists (`rds`, `l2tp_*`, `batman-adv`, `floppy`). They come with `kernel-modules-extra`, which this kernel's RPM does not replace |
 | `fixes/system/console-loglevel.service` | `dmesg -n 7` after plymouth, so netconsole gets more than `KERN_EMERG` |
-| `fixes/system/90-titan-ridge-xhci-runtime-on.rules` | Keep Titan Ridge xHCI (`15ec`) out of runtime suspend. 0103 clears wake capability, which also stops hotplug from waking the controller. Interim, until 0103 is replaced |
+| `fixes/system/90-titan-ridge-xhci-runtime-on.rules` | Keep Titan Ridge xHCI (`15ec`) out of runtime suspend. 0103 clears wake capability, which also stops hotplug from waking the controller. Kernels before macpro5 only; 0107 replaces it |
 | `fixes/system/lvm-global-filter.conf` | `lvm.conf` `devices/global_filter`: scan only `nvme0n1`, so an unresponsive USB disk cannot stall `lvm2-monitor` at boot |
 | `fixes/bluetooth/` | Hex to `.hcd` converter for Apple's BCM4364B3 firmware (untested) |
 

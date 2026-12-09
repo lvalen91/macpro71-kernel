@@ -103,6 +103,17 @@ macpro3 is now the default and only installed kernel; macpro2 removed.
 
 macpro4 is now the default; macpro3 stays installed as fallback.
 
+## Titan Ridge AER errors (2026-12-09)
+
+| Item | Finding |
+|---|---|
+| Symptom | One uncorrectable non-fatal AER per Titan Ridge downstream port (`15ea` at 17/51/8b/c5:02.0): `ACSViol` + `UnsupReq`, then `xhci_hcd: can't recover` / `device recovery failed`. xHCI keeps working |
+| History | 0 on 7.3.3-310, macpro2 and early macpro3 boots. First at 372 s of the 2026-11-16 22:32 boot, 0.19 s after `power/control=on` was written to `53:00.0` by hand; every boot since at the time `90-titan-ridge-xhci-runtime-on.rules` runs |
+| Cause | xHCI (`15ec`) resumes from D3cold without its bus number and sends LTR (`0x34000000 0x00000010`) or PM_PME (`0x30000000 0x00000018`) with requester ID 0000. The port has ACS `SrcValid+` (ACSViol) and LTR disabled (UnsupReq) |
+| Not possible | Enabling LTR: root port 13:00.0 has `DevCap2 LTR-` |
+| Unrelated | LKML "Disable AER for Titan Ridge 4C 2018" (T2 iMac correctable `BadDLLP`). Polaris 12:00.x config-read UR burst at ~15 s (present on 7.3.3) |
+| Fix | 0107: no `XHCI_DEFAULT_PM_RUNTIME_ALLOW` for `15ec` on MacPro7,1, so the controllers stay in D0; udev rule retired. Boot unverified |
+
 ## Fans
 
 - Map: F0 rear blower (RAM, PSU, flash); F1 W6900X; F2 580X; F3 CPU.

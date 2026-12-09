@@ -1,0 +1,41 @@
+From b7d96320f7fabd9b48ae62b4458ea30630f89cb9 Mon Sep 17 00:00:00 2001
+From: Atharva Tiwari <atharvatiwarilinuxdev@gmail.com>
+Date: Thu, 19 Nov 2026 19:45:09 +0000
+Subject: [PATCH 105/106] x86/rtc: let NTP sync reach macsmc-rtc on T2 Macs
+
+Backport of the arch/x86/kernel/rtc.c hunk of t2linux/linux-t2-patches
+8bd72a8 (3009). With CONFIG_GENERIC_CMOS_UPDATE, sync_hw_clock() calls
+update_persistent_clock64() first; it writes the CMOS clock and returns
+0, so update_rtc() never sets rtc0 (macsmc-rtc). The SMC clock then
+drifts (about 31 ppm fast). Return -ENODEV on T2 Macs so the RTC class
+device is updated instead (t2linux/T2-Debian-and-Ubuntu-Kernel#237).
+---
+ arch/x86/kernel/rtc.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/x86/kernel/rtc.c b/arch/x86/kernel/rtc.c
+index 314b062..90f24e6 100644
+--- a/arch/x86/kernel/rtc.c
++++ b/arch/x86/kernel/rtc.c
+@@ -3,6 +3,7 @@
+  * RTC related functions
+  */
+ #include <linux/acpi.h>
++#include <linux/platform_data/x86/apple.h>
+ #include <linux/platform_device.h>
+ #include <linux/mc146818rtc.h>
+ #include <linux/export.h>
+@@ -101,6 +102,10 @@ EXPORT_SYMBOL(rtc_cmos_write);
+ 
+ int update_persistent_clock64(struct timespec64 now)
+ {
++	if (IS_ENABLED(CONFIG_MACSMC_ACPI) &&
++			IS_ENABLED(CONFIG_RTC_DRV_MACSMC) && has_apple_t2_chip)
++		return -ENODEV;
++
+ 	return x86_platform.set_wallclock(&now);
+ }
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,57 @@
+From 2bad1eb10be75f8b0042b83007562a21022221a4 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:29:39 -0900
+Subject: [PATCH] usb: xhci-pci: keep Titan Ridge xHCI out of runtime PM on the
+ Mac Pro 7,1
+
+The Mac Pro 7,1 Titan Ridge xHCI (15ec) loses its captured bus number in
+D3cold. On runtime resume it sends an LTR or PM_PME message with
+requester ID 0000 before config space is restored. The Titan Ridge
+downstream port (15ea) has ACS Source Validation enabled and LTR
+disabled, so each resume logs an uncorrectable non-fatal AER error
+(ACSViol, plus UnsupReq for LTR), followed by "device recovery failed"
+because xhci-pci has no error handlers. The root port has no LTR
+support, so enabling LTR on the path is not an option.
+
+Do not set XHCI_DEFAULT_PM_RUNTIME_ALLOW for these controllers on this
+machine. Runtime PM stays forbidden (the PCI default), the controllers
+stay in D0, and hotplug works without the interim udev rule that wrote
+power/control=on.
+---
+ drivers/usb/host/xhci-pci.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/usb/host/xhci-pci.c b/drivers/usb/host/xhci-pci.c
+index b407676..6dc7327 100644
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -12,6 +12,7 @@
+ #include <linux/slab.h>
+ #include <linux/module.h>
+ #include <linux/acpi.h>
++#include <linux/dmi.h>
+ #include <linux/reset.h>
+ #include <linux/suspend.h>
+ #include <linux/bitfield.h>
+@@ -416,6 +417,18 @@ static void xhci_pci_quirks(struct device *dev, struct xhci_hcd *xhci)
+ 	     pdev->device == PCI_DEVICE_ID_INTEL_MAPLE_RIDGE_XHCI))
+ 		xhci->quirks |= XHCI_DEFAULT_PM_RUNTIME_ALLOW;
+ 
++	/*
++	 * Mac Pro 7,1: a Titan Ridge xHCI resumed from D3cold sends an LTR or
++	 * PME message with requester ID 0000 before its bus number is
++	 * restored. The downstream port (15ea) reports it as an ACS violation
++	 * and an unsupported request. Leave runtime PM forbidden there.
++	 */
++	if (pdev->vendor == PCI_VENDOR_ID_INTEL &&
++	    pdev->device == PCI_DEVICE_ID_INTEL_TITAN_RIDGE_4C_XHCI &&
++	    dmi_match(DMI_SYS_VENDOR, "Apple Inc.") &&
++	    dmi_match(DMI_PRODUCT_NAME, "MacPro7,1"))
++		xhci->quirks &= ~XHCI_DEFAULT_PM_RUNTIME_ALLOW;
++
+ 	if (pdev->vendor == PCI_VENDOR_ID_ETRON &&
+ 	    (pdev->device == PCI_DEVICE_ID_ETRON_EJ168 ||
+ 	     pdev->device == PCI_DEVICE_ID_ETRON_EJ188)) {
+-- 
+2.56.1
+
