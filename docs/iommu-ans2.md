@@ -1,6 +1,6 @@
 # ANS2 and `iommu=pt`
 
-`iommu=nopt` is proven. Keep it on every entry. Do not boot with `iommu=pt` to test.
+`iommu=nopt` is proven. It is built into the custom kernels' cmdline (`CONFIG_CMDLINE`), so loader entries do not need it. Keep it in `/etc/kernel/cmdline` (`fixes/system/kernel-cmdline`) so any other kernel gets it in its entry. Never put `iommu=pt` in an entry: the entry value comes later and wins. Check: `/proc/cmdline` has `iommu=nopt`, IOMMU groups are `DMA-FQ`, not `identity`.
 
 ## Evidence
 

@@ -4,7 +4,7 @@ Hardware: Mac Pro 7,1, Xeon W-3265, Radeon Pro 580X + W6900X, T2. Fedora 45, t2l
 
 | Problem | Cause | Fix | Status |
 |---|---|---|---|
-| T2 panics (`PRP_DDR_ERR`) on boot | Built-in `iommu=pt` from the t2linux cmdline breaks ANS2; cause unproven (see `iommu-ans2.md`) | `iommu=nopt` | Required on every entry |
+| T2 panics (`PRP_DDR_ERR`) on boot | Built-in `iommu=pt` from the t2linux cmdline breaks ANS2; cause unproven (see `iommu-ans2.md`) | `iommu=nopt` | Required on every boot: built into the custom kernels; `/etc/kernel/cmdline` for any other kernel |
 | ~30 s of boot in ACPI EC timeouts | DSDT/ECDT declare a legacy EC (`PNP0C09`, ports 0x62/0x66) used only by macOS-path AML; real SMC is `APP0001` | `acpi.ec_delay=10`; kernel patch 0101; 0104 (opt-in `acpi.ec_skip_macpro71=1`) dropped | `ec_delay=10`: kernel phase 31.7 s to 2.3 s, boot 95.6 s to 53.7 s. 0101 verified 2026-11-16 (`ec_delay` reads 10 with no cmdline parameter); cmdline parameter dropped. 0104 failed (below) |
 | ~52 s udev stall at boot | `applesmc` (legacy port 0x300 SMC) probes with -5 on a T2 MMIO SMC | `SENSORS_APPLESMC` off (7.3.3 used a blacklist) | Verified |
 | No Bluetooth | BCM4364B3 on UART; ACPI reports BCM2E7C absent | linux-t2-patches 9003 | Works on 7.3.3-310 via livepatch; works on 7.3.4-macpro2 with 9003 built in, no livepatch. Runs on ROM firmware, placeholder address; Apple firmware conversion in `fixes/bluetooth/`, untested |
@@ -152,6 +152,6 @@ macpro5 is now the default; macpro4 and macpro3 stay installed as fallbacks.
 
 ## Kernel notes
 
-- Built-in cmdline is `intel_iommu=on iommu=nopt pm_async=off`; the later entry value wins on conflicts.
+- Built-in cmdline is `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; entry options are appended and win on conflicts. Entries need not repeat these.
 - Do not use `acpi_osi=!Darwin`. Do not read EC debugfs.
 - `set_memory.c` W^X warning is the ITS mitigation thunk on Cascade Lake; leave ITS enabled.

@@ -36,7 +36,7 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
 sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro5-*.rpm
 ```
 
-Check before rebooting: the new loader entry has `iommu=nopt`, and the initramfs contains what the root needs. The build uses `-march=native`: build on the machine that runs it.
+Check before rebooting: the kernel has `iommu=nopt` built in (`grep CONFIG_CMDLINE= /boot/config-*`) or the loader entry has it, the entry has no `iommu=pt`, and the initramfs contains what the root needs. The build uses `-march=native`: build on the machine that runs it.
 
 ## Fixes
 
