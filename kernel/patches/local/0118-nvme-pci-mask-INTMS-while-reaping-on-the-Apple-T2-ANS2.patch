@@ -1,0 +1,243 @@
+From 3f04dee34fc91dec4d19389c61d8b2f8da9e3736 Mon Sep 17 00:00:00 2001
+From: Nikita Arutiunov <i@nickaroot.me>
+Date: Thu, 10 Dec 2026 11:37:50 -0900
+Subject: [PATCH] nvme-pci: mask INTMS while reaping on the Apple T2 ANS2
+ (106b:2005)
+
+Under concurrent load the ANS2 NVMe controller behind the Apple T2 stalls
+an I/O queue for the whole I/O timeout and logs
+
+  nvme nvme0: I/O tag N (xxxx) QID 1 timeout, completion polled
+
+The completion entry is in host memory, but no new interrupt arrives.  The
+ANS2 has a single MSI without per-vector masking (MSI: Count=1/8
+Maskable-), and in single-MSI mode the NVMe PCIe transport only sends a
+message when the vector's interrupt status goes from clear to set, or when
+the vector is unmasked through INTMC while the status is set.  nvme-pci
+never uses INTMS/INTMC, so a completion posted while the CQ is being
+reaped, or one that becomes visible only after its MSI was handled, leaves
+the status set with no further message until the timeout handler polls
+the queue.
+
+Mask with INTMS while reaping and unmask with INTMC afterwards, as the NVMe
+PCIe transport specification recommends for pin-based and MSI interrupts;
+an unmask with the status still set re-raises the MSI, so nothing is left
+behind.  Since all queues share vector 0, the admin queue's handler reaps
+every enabled queue under one lock, and the timeout poll takes the same
+lock.  Threaded interrupts are not used for such a device.  This removes
+the lost interrupt instead of shortening the timeout or polling.
+
+The behaviour is a new quirk, NVME_QUIRK_INTM_REAP ("intm_reap"), set only
+for 106b:2005 and ignored when MSI-X is in use (INTMS/INTMC must not be
+used with MSI-X).  It can be turned off with
+nvme.quirks=106b:2005:^intm_reap.
+
+Original patch by Nikita Arutiunov (GitHub nickaroot), GPL-2.0:
+Link: https://github.com/nickaroot/t2-nvme-fix
+Link: https://github.com/nickaroot/t2-nvme-fix/blob/80a07dacdc3b983acb266aa3b2403cb8218e0acd/patches/0001-nvme-pci-apple-t2-intm.patch
+The author measured 8 timeouts (max latency 30.45 s) in 20 min of mixed
+fio load with the stock driver and 0 (max 0.05 s) with INTMS/INTMC alone
+(variant "t2intm": t2_intm=1 t2_sqlock=0 t2_rdflush=0 t2_poll_ms=0).
+
+[lvalen91: adapted for 7.3.8 + t2linux patches.  Kept only the INTMS/INTMC
+ reaping, which is the part the author's own A/B runs show fixes the
+ stall.  Dropped the SQ doorbell lock with a CSTS read-back per submission
+ (no effect in the author's runs: 6 vs 8 timeouts; costs a non-posted MMIO
+ read per I/O), the CSTS read after INTMC, and the 100 ms backstop poll
+ (it would turn a recurrence into a short stall instead of exposing it).
+ Gated on a dedicated quirk instead of NVME_QUIRK_SHARED_TAGS, and dropped
+ the runtime module parameters.]
+---
+ drivers/nvme/host/nvme.h | 11 +++++
+ drivers/nvme/host/pci.c  | 95 ++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 102 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/nvme/host/nvme.h b/drivers/nvme/host/nvme.h
+index 8ac589c..f6f1853 100644
+--- a/drivers/nvme/host/nvme.h
++++ b/drivers/nvme/host/nvme.h
+@@ -192,6 +192,15 @@ enum nvme_quirks {
+ 	 * Admin queue DMA buffers must be page aligned
+ 	 */
+ 	NVME_QUIRK_ADMIN_PAGE_ALIGN		= (1 << 23),
++
++	/*
++	 * Single MSI or pin-based interrupt that is raised only when the
++	 * interrupt status goes from clear to set: mask it with INTMS while
++	 * reaping and unmask it with INTMC afterwards, so that a completion
++	 * posted during the reap raises a new interrupt.  All queues must share
++	 * vector 0.
++	 */
++	NVME_QUIRK_INTM_REAP			= (1 << 24),
+ };
+ 
+ static inline char *nvme_quirk_name(enum nvme_quirks q)
+@@ -245,6 +254,8 @@ static inline char *nvme_quirk_name(enum nvme_quirks q)
+ 		return "dmapool_align_512";
+ 	case NVME_QUIRK_ADMIN_PAGE_ALIGN:
+ 		return "admin_page_align";
++	case NVME_QUIRK_INTM_REAP:
++		return "intm_reap";
+ 	}
+ 
+ 	return "unknown";
+diff --git a/drivers/nvme/host/pci.c b/drivers/nvme/host/pci.c
+index eb74bd8..363fd62 100644
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -308,6 +308,7 @@ struct nvme_dev {
+ 	void __iomem *bar;
+ 	unsigned long bar_mapped_size;
+ 	struct mutex shutdown_lock;
++	spinlock_t intm_lock;
+ 	bool subsystem;
+ 	u64 cmb_size;
+ 	bool cmb_use_sqes;
+@@ -359,6 +360,16 @@ static inline struct nvme_dev *to_nvme_dev(struct nvme_ctrl *ctrl)
+ 	return container_of(ctrl, struct nvme_dev, ctrl);
+ }
+ 
++/*
++ * INTMS/INTMC must not be used with MSI-X, so the quirk only takes effect on
++ * a single MSI or a pin-based interrupt.
++ */
++static inline bool nvme_pci_intm_reap(struct nvme_dev *dev)
++{
++	return (dev->ctrl.quirks & NVME_QUIRK_INTM_REAP) &&
++		!to_pci_dev(dev->dev)->msix_enabled;
++}
++
+ /*
+  * An NVM Express queue.  Each device has at least two (one for admin
+  * commands and one for I/O commands).
+@@ -1638,11 +1649,77 @@ static inline bool nvme_poll_cq(struct nvme_queue *nvmeq,
+ 	return found;
+ }
+ 
++/*
++ * With a single MSI the NVMe PCIe transport sends a message only when the
++ * interrupt status of the vector goes from clear to set, or when the vector
++ * is unmasked through INTMC while the status is set.  The ANS2 behind the
++ * Apple T2 (106b:2005) depends on this: a completion posted while the CQ is
++ * being reaped, or one that becomes visible in host memory only after its
++ * MSI was handled, leaves the status set without a new message, and the
++ * queue then waits for the I/O timeout ("completion polled").  Mask with
++ * INTMS while reaping and unmask with INTMC afterwards, as the NVMe PCIe
++ * transport specification recommends for pin-based and MSI interrupts, so
++ * that anything still pending raises a fresh message.
++ *
++ * @only reaps just that queue, NULL reaps all enabled queues.  Must be called
++ * with intm_lock held.
++ */
++static bool nvme_intm_reap(struct nvme_dev *dev, struct nvme_queue *only,
++			   struct io_comp_batch *iob)
++{
++	bool intm = dev->ctrl.ctrl_config & NVME_CC_ENABLE;
++	bool found = false;
++	int i;
++
++	lockdep_assert_held(&dev->intm_lock);
++
++	if (intm)
++		writel(1, dev->bar + NVME_REG_INTMS);
++	if (only) {
++		found = nvme_poll_cq(only, iob);
++	} else {
++		for (i = dev->ctrl.queue_count - 1; i >= 0; i--) {
++			struct nvme_queue *nvmeq = &dev->queues[i];
++
++			/* polled queues are reaped by io_poll under cq_poll_lock */
++			if (test_bit(NVMEQ_ENABLED, &nvmeq->flags) &&
++			    !test_bit(NVMEQ_POLLED, &nvmeq->flags))
++				found |= nvme_poll_cq(nvmeq, iob);
++		}
++	}
++	if (intm)
++		writel(1, dev->bar + NVME_REG_INTMC);
++	return found;
++}
++
++static irqreturn_t nvme_intm_irq(struct nvme_queue *nvmeq)
++{
++	struct nvme_dev *dev = nvmeq->dev;
++	DEFINE_IO_COMP_BATCH(iob);
++	unsigned long flags;
++	bool found;
++
++	/* all queues share vector 0; the admin queue's handler reaps them all */
++	if (nvmeq->qid)
++		return IRQ_NONE;
++
++	spin_lock_irqsave(&dev->intm_lock, flags);
++	found = nvme_intm_reap(dev, NULL, &iob);
++	spin_unlock_irqrestore(&dev->intm_lock, flags);
++
++	if (!rq_list_empty(&iob.req_list))
++		nvme_pci_complete_batch(&iob);
++	return found ? IRQ_HANDLED : IRQ_NONE;
++}
++
+ static irqreturn_t nvme_irq(int irq, void *data)
+ {
+ 	struct nvme_queue *nvmeq = data;
+ 	DEFINE_IO_COMP_BATCH(iob);
+ 
++	if (nvme_pci_intm_reap(nvmeq->dev))
++		return nvme_intm_irq(nvmeq);
++
+ 	if (nvme_poll_cq(nvmeq, &iob)) {
+ 		if (!rq_list_empty(&iob.req_list))
+ 			nvme_pci_complete_batch(&iob);
+@@ -1666,7 +1741,9 @@ static irqreturn_t nvme_irq_check(int irq, void *data)
+  */
+ static void nvme_poll_irqdisable(struct nvme_queue *nvmeq)
+ {
+-	struct pci_dev *pdev = to_pci_dev(nvmeq->dev->dev);
++	struct nvme_dev *dev = nvmeq->dev;
++	struct pci_dev *pdev = to_pci_dev(dev->dev);
++	unsigned long flags;
+ 	int irq;
+ 
+ 	WARN_ON_ONCE(test_bit(NVMEQ_POLLED, &nvmeq->flags));
+@@ -1674,7 +1751,13 @@ static void nvme_poll_irqdisable(struct nvme_queue *nvmeq)
+ 	irq = pci_irq_vector(pdev, nvmeq->cq_vector);
+ 	disable_irq(irq);
+ 	spin_lock(&nvmeq->cq_poll_lock);
+-	nvme_poll_cq(nvmeq, NULL);
++	if (nvme_pci_intm_reap(dev)) {
++		spin_lock_irqsave(&dev->intm_lock, flags);
++		nvme_intm_reap(dev, nvmeq, NULL);
++		spin_unlock_irqrestore(&dev->intm_lock, flags);
++	} else {
++		nvme_poll_cq(nvmeq, NULL);
++	}
+ 	spin_unlock(&nvmeq->cq_poll_lock);
+ 	enable_irq(irq);
+ }
+@@ -2184,7 +2267,7 @@ static int queue_request_irq(struct nvme_queue *nvmeq)
+ 	struct pci_dev *pdev = to_pci_dev(nvmeq->dev->dev);
+ 	int nr = nvmeq->dev->ctrl.instance;
+ 
+-	if (use_threaded_interrupts) {
++	if (use_threaded_interrupts && !nvme_pci_intm_reap(nvmeq->dev)) {
+ 		return pci_request_irq(pdev, nvmeq->cq_vector, nvme_irq_check,
+ 				nvme_irq, nvmeq, "nvme%dq%d", nr, nvmeq->qid);
+ 	} else {
+@@ -3701,6 +3784,7 @@ static struct nvme_dev *nvme_pci_alloc_dev(struct pci_dev *pdev,
+ 		return ERR_PTR(-ENOMEM);
+ 	INIT_WORK(&dev->ctrl.reset_work, nvme_reset_work);
+ 	mutex_init(&dev->shutdown_lock);
++	spin_lock_init(&dev->intm_lock);
+ 
+ 	dev->nr_write_queues = write_queues;
+ 	dev->nr_poll_queues = poll_queues;
+@@ -4305,7 +4389,8 @@ static const struct pci_device_id nvme_id_table[] = {
+ 				NVME_QUIRK_128_BYTES_SQES |
+ 				NVME_QUIRK_SHARED_TAGS |
+ 				NVME_QUIRK_SKIP_CID_GEN |
+-				NVME_QUIRK_IDENTIFY_CNS },
++				NVME_QUIRK_IDENTIFY_CNS |
++				NVME_QUIRK_INTM_REAP },
+ 	{ PCI_DEVICE_CLASS(PCI_CLASS_STORAGE_EXPRESS, 0xffffff) },
+ 	{ 0, }
+ };

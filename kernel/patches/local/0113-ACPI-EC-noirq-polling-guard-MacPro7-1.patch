@@ -5,8 +5,8 @@ While interrupts are blocked (early boot until "EC: interrupt unblocked",
 suspend/resume noirq) ec.c sets polling_guard = 0 and reads EC_SC in a
 tight loop. On the Mac Pro 7,1 the EC (T2 behind eSPI) then leaves IBF
 set until the transaction times out; every _PSW/_REG access in that
-window returns AE_TIME (11 per boot). GPE-driven transactions later in
-the same boot complete.
+window returned AE_TIME (11 per boot, macpro5/macpro6). GPE-driven
+transactions later in the same boot complete.
 
 Add acpi.ec_noirq_guard (us; 0 = none, as upstream; -1 = platform
 default) and set it to 550 us on the Mac Pro 7,1, the guard the driver
@@ -14,14 +14,21 @@ already uses outside noirq. Raise the quirk's transaction timeout from
 10 ms to 30 ms: guarded polling advances one step per jiffy and a write
 needs four steps.
 
-Hypothesis, not verified: needs one boot. acpi.ec_noirq_guard=0 restores
-the old behaviour for an A/B test. Applies on top of 0101 + 0108.
+Log one line per timed-out transaction (command, EC_SC, write/read
+progress, busy_polling), so a remaining timeout shows the EC state
+instead of only the AML AE_TIME.
+
+macpro9 (with 0108 no-burst, EC dyndbg on): 0 AE_TIME, 28 early
+transactions at 1.11-1.23 s, max 4.2 ms. macpro10 drops 0108: burst
+mode returns, so a pass here shows the unguarded polling was the cause
+and burst mode was not. acpi.ec_noirq_guard=0 restores the old
+behaviour for an A/B test. Applies on top of 0101.
 ---
---- a/drivers/acpi/ec.c	2026-12-10 09:34:09.950567511 -0900
-+++ b/drivers/acpi/ec.c	2026-12-10 09:34:09.960589804 -0900
-@@ -140,6 +140,10 @@
- module_param_named(ec_macpro71_burst, ec_no_burst_off, bool, 0444);
- MODULE_PARM_DESC(ec_macpro71_burst, "Keep EC burst mode on the Mac Pro 7,1 (disables the no-burst quirk)");
+--- a/drivers/acpi/ec.c
++++ b/drivers/acpi/ec.c
+@@ -136,6 +136,10 @@
+ module_param(ec_freeze_events, bool, 0644);
+ MODULE_PARM_DESC(ec_freeze_events, "Disabling event handling during suspend/resume");
  
 +static int ec_noirq_guard __read_mostly = -1;
 +module_param(ec_noirq_guard, int, 0444);
@@ -30,7 +37,19 @@ the old behaviour for an A/B test. Applies on top of 0101 + 0108.
  static bool ec_no_wakeup __read_mostly;
  module_param(ec_no_wakeup, bool, 0644);
  MODULE_PARM_DESC(ec_no_wakeup, "Do not wake up from suspend-to-idle");
-@@ -1026,7 +1030,7 @@
+@@ -803,6 +807,11 @@
+ 	ret = ec_poll(ec);
+ 
+ 	spin_lock_irqsave(&ec->lock, tmp);
++	if (ret == -ETIME)
++		pr_warn_ratelimited("cmd 0x%02x timed out: EC_SC=0x%02x wi=%d/%d ri=%d/%d busy_polling=%d\n",
++				    t->command,
++				    inb(ec->command_addr), t->wi, t->wlen,
++				    t->ri, t->rlen, ec->busy_polling);
+ 	if (t->irq_count == ec_storm_threshold)
+ 		acpi_ec_unmask_events(ec);
+ 	ec_dbg_req("Command(%s) stopped", acpi_ec_cmd_string(t->command));
+@@ -1016,7 +1025,7 @@
  
  	spin_lock_irqsave(&ec->lock, flags);
  	ec->busy_polling = true;
@@ -39,7 +58,7 @@ the old behaviour for an A/B test. Applies on top of 0101 + 0108.
  	ec_log_drv("interrupt blocked");
  	spin_unlock_irqrestore(&ec->lock, flags);
  }
-@@ -1440,7 +1444,7 @@
+@@ -1430,7 +1439,7 @@
  	INIT_WORK(&ec->work, acpi_ec_event_handler);
  	ec->timestamp = jiffies;
  	ec->busy_polling = true;
@@ -48,7 +67,7 @@ the old behaviour for an A/B test. Applies on top of 0101 + 0108.
  	ec->gpe = -1;
  	ec->irq = -1;
  	return ec;
-@@ -1972,8 +1976,19 @@
+@@ -1962,8 +1971,19 @@
  static int ec_short_delay(const struct dmi_system_id *id)
  {
  	if (ec_delay == ACPI_EC_DELAY) {
@@ -68,5 +87,5 @@ the old behaviour for an A/B test. Applies on top of 0101 + 0108.
 +		pr_info("Detected Mac Pro 7,1, EC noirq polling guard %d us\n",
 +			ec_noirq_guard);
  	}
- 	/*
- 	 * The T2 EC answers GPE-driven transactions, but every access made
+ 	return 0;
+ }

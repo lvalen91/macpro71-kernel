@@ -1,0 +1,86 @@
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Subject: [PATCH] wifi: brcmfmac: match complete firmware capability names
+
+brcmf_feat_firmware_capabilities() sets feature flags with strnstr() on the
+space-separated "cap" string. The Apple BCM4364 firmware (9.30.514.0.32.5.94,
+and every brcmfmac4364b2/b3 Apple image checked) has no "p2p" capability but
+does have "hp2p". The substring match turns "hp2p" into BRCMF_FEAT_P2P, so
+the wiphy advertises P2P-client/P2P-GO/P2P-device. wpa_supplicant then
+creates p2p-dev-wlp2s0, the firmware rejects "p2p_da_override", and the
+interface creation fails:
+
+  brcmf_p2p_set_firmware: failed to update device address ret -52
+  brcmf_p2p_create_p2pdev: set p2p_disc error
+  brcmf_cfg80211_add_iface: add iface p2p-dev-wlp2s0 type 10 failed: err=-52
+
+Evidence: the live "cap" string (debugfs fwcap) lists awdl and hp2p, no
+p2p. The firmware's static capability token table holds no "p2p " entry,
+while Broadcom/Cypress images with Wi-Fi Direct do (43430, 43455, 4350c2).
+Asahi Linux fixed the same mis-detection for BCM4388 ("hp2p" without "p2p")
+with this change (Michael Reeves, "wifi: brcmfmac: Match complete firmware
+capability names").
+
+Split the string on whitespace and compare whole names. Drop the trailing
+space workaround in the "sae " entry, now unneeded. Read at most
+MAX_CAPS_BUFFER_SIZE bytes into a zeroed buffer one byte larger so the
+string is always terminated.
+
+On this firmware the result is P2P cleared and all other flags unchanged
+(SAE, FWAUTH, DOT11H still match whole tokens).
+
+Fixes: ec64241c9fd2 ("brcmfmac: obtain feature info using 'cap' firmware command")
+Link: https://github.com/AsahiLinux/linux/commit/1ec4ed7d219b
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+@@ -42,7 +42,7 @@
+ 	{ BRCMF_FEAT_MONITOR_FLAG, "rtap" },
+ 	{ BRCMF_FEAT_MONITOR_FMT_RADIOTAP, "rtap" },
+ 	{ BRCMF_FEAT_DOT11H, "802.11h" },
+-	{ BRCMF_FEAT_SAE, "sae " },
++	{ BRCMF_FEAT_SAE, "sae" },
+ 	{ BRCMF_FEAT_FWAUTH, "idauth" },
+ 	{ BRCMF_FEAT_SAE_EXT, "sae_ext" },
+ };
+@@ -228,11 +228,13 @@
+ static void brcmf_feat_firmware_capabilities(struct brcmf_if *ifp)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+-	char caps[MAX_CAPS_BUFFER_SIZE];
++	char caps[MAX_CAPS_BUFFER_SIZE + 1] = {};
++	char *cap, *next = caps;
+ 	enum brcmf_feat_id id;
+ 	int i, err;
+ 
+-	err = brcmf_fil_iovar_data_get(ifp, "cap", caps, sizeof(caps));
++	/* Keep the last byte as terminator: firmware may fill the buffer. */
++	err = brcmf_fil_iovar_data_get(ifp, "cap", caps, sizeof(caps) - 1);
+ 	if (err) {
+ 		bphy_err(drvr, "could not get firmware cap (%d)\n", err);
+ 		return;
+@@ -240,12 +242,22 @@
+ 
+ 	brcmf_dbg(INFO, "[ %s]\n", caps);
+ 
+-	for (i = 0; i < ARRAY_SIZE(brcmf_fwcap_map); i++) {
+-		if (strnstr(caps, brcmf_fwcap_map[i].fwcap_id, sizeof(caps))) {
++	/*
++	 * Match whole capability names. A substring match takes "hp2p"
++	 * (Apple firmware) for "p2p" and offers Wi-Fi Direct that the
++	 * firmware does not implement.
++	 */
++	while ((cap = strsep(&next, " \t\r\n")) != NULL) {
++		if (!*cap)
++			continue;
++
++		for (i = 0; i < ARRAY_SIZE(brcmf_fwcap_map); i++) {
++			if (strcmp(cap, brcmf_fwcap_map[i].fwcap_id))
++				continue;
+ 			id = brcmf_fwcap_map[i].feature;
+ 			brcmf_dbg(INFO, "enabling feature: %s\n",
+ 				  brcmf_feat_names[id]);
+-			ifp->drvr->feat_flags |= BIT(id);
++			drvr->feat_flags |= BIT(id);
+ 		}
+ 	}
+ }

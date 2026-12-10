@@ -1,0 +1,14 @@
+#!/usr/bin/sh
+# Override of /usr/lib/NetworkManager/dispatcher.d/04-iscsi (iscsi-initiator-utils).
+# "reload" queues a job for an inactive iscsi.service; that unit is
+# After=network-online.target and Before=remote-fs.target, so the job holds
+# remote-fs.target (and gdm/plymouth-quit-wait) until network-online, then fails
+# ("Unit cannot be reloaded because it is inactive"). try-reload-or-restart is
+# a no-op for an inactive unit and reloads an active one (sessions rescanned).
+# Remove this file to return to the packaged script.
+
+case "$2" in
+	up|vpn-up)
+		/bin/systemctl --no-block try-reload-or-restart iscsi.service || :
+		;;
+esac

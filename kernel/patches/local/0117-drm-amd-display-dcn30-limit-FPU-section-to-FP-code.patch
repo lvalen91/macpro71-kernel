@@ -1,0 +1,82 @@
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:00:00 -0900
+Subject: [PATCH] drm/amd/display: dcn30: limit FPU section to FP code in
+ resource construct
+
+dcn30_resource_construct() runs almost its whole body between
+DC_FP_START() and DC_FP_END(). On x86 that is kernel_fpu_begin():
+preemption and softirqs are off. The constructors called in it allocate
+with GFP_KERNEL, which may sleep. With CONFIG_DEBUG_ATOMIC_SLEEP on a
+Radeon Pro W6900X (DCN 3.0, MacPro7,1):
+
+  BUG: sleeping function called from invalid context at ./include/linux/sched/mm.h:322
+  in_atomic(): 1, irqs_disabled(): 0, non_block: 0, pid: 705, name: (udev-worker)
+  preempt_count: 201, expected: 0
+   __kmalloc_cache_noprof
+   dcn30_clock_source_create
+   dcn30_resource_construct
+   dcn30_create_resource_pool
+
+The same was reported by a static checker on amd-gfx (Feb 2024) for
+dcn30_clock_source_create, dccg30_create and dcn30_hubbub_create.
+
+Only three calls in construct run FP code (dml files, built with FP flags):
+dcn20_patch_bounding_box() and patch_dcn30_soc_bounding_box() in
+init_soc_bounding_box(), and dml_init_instance(). Put each in its own
+FP section, as dcn301/dcn302 do for init_soc_bounding_box(), and drop
+the section around the rest. dcn20_patch_bounding_box() asserts FP and
+was only covered by the outer section.
+
+dml_init_instance() is kept in a section: its struct copies of the soc
+and ip parameters (doubles) may be emitted as SSE moves.
+
+Link: https://lists.freedesktop.org/archives/amd-gfx/2024-February/104048.html
+---
+--- a/drivers/gpu/drm/amd/display/dc/resource/dcn30/dcn30_resource.c
++++ b/drivers/gpu/drm/amd/display/dc/resource/dcn30/dcn30_resource.c
+@@ -1670,8 +1670,8 @@
+ 	loaded_ip->max_num_otg = pool->base.res_cap->num_timing_generator;
+ 	loaded_ip->max_num_dpp = pool->base.pipe_count;
+ 	loaded_ip->clamp_min_dcfclk = dc->config.clamp_min_dcfclk;
+-	dcn20_patch_bounding_box(dc, loaded_bb);
+ 	DC_FP_START();
++	dcn20_patch_bounding_box(dc, loaded_bb);
+ 	patch_dcn30_soc_bounding_box(dc, &dcn3_0_soc);
+ 	DC_FP_END();
+ 
+@@ -2450,8 +2450,6 @@
+ 		pipe_fuses = 0x3e;
+ 	}
+ 
+-	DC_FP_START();
+-
+ 	ctx->dc_bios->regs = &bios_regs;
+ 
+ 	pool->base.res_cap = &res_cap_dcn3;
+@@ -2618,7 +2616,10 @@
+ 	dcn3_0_ip.max_num_dpp = num_pipes;
+ 	dcn3_0_ip.max_num_otg = num_pipes;
+ 
++	/* dml is built with FP flags: the struct copies may use SSE registers */
++	DC_FP_START();
+ 	dml_init_instance(&dc->dml, &dcn3_0_soc, &dcn3_0_ip, DML_PROJECT_DCN30);
++	DC_FP_END();
+ 
+ 	/* IRQ */
+ 	init_data.ctx = dc->ctx;
+@@ -2779,13 +2780,10 @@
+ 		pool->base.oem_device = NULL;
+ 	}
+ 
+-	DC_FP_END();
+-
+ 	return true;
+ 
+ create_fail:
+ 
+-	DC_FP_END();
+ 	dcn30_resource_destruct(pool);
+ 
+ 	return false;
+-- 
+2.47.0
