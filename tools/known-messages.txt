@@ -1,0 +1,32 @@
+# Known boot messages -> docs/issues.md entry. One per line: <issue#><TAB><extended regex>.
+# Matched against `journalctl -o cat` lines. A message matching nothing is reported as NEW.
+# Fixed issues are deliberately absent: if their message returns, it shows up as NEW.
+# A kernel report (BUG/WARNING ... </TASK>) or an asterisk banner is matched as one
+# block joined with " | ", so name the header and a specific stack frame / text line.
+1	ACPI Error: Timeout from EC hardware or EC device driver
+1	ACPI Error: AE_TIME, Returned by Handler for \[EmbeddedControl\]
+1	ACPI Error: Aborting method .* due to previous error \(AE_TIME\)
+1	ACPI: EC: cmd 0x[0-9a-f]+ timed out: EC_SC=
+11	DMAR: (DRHD: handling fault status|\[DMA (Read|Write)[^]]*\] Request device \[(0000:)?03:00\.0\])
+12	atlantic 0000:03:00\.0: (PCIe Bus Error: severity=Correctable|  device \[1d6a:|  \[ ?0\] RxErr)
+13	nvme nvme[0-9]+: .*completion polled
+15	amdgpu: Failed to populate edc leakage registers
+16	CPA detected W\^X violation
+17	usb: port power management may be unreliable
+18	lpc_ich 0000:00:1f\.0: No MFD cells added
+19	MMIO Stale Data CPU bug present and SMT on
+20	integrity: Reading UEFI Secure Boot Certs is not supported on T2 Macs
+24	hci_uart_bcm serial0-0: (Unexpected ACPI gpio_int_idx|Unexpected number of ACPI GPIOs|No reset resource, using default baud rate)
+22	Bluetooth: hci0: BCM: (firmware Patch file not found, tried:|'brcm/BCM[0-9A-Z]*\.hcd')
+25	brcmf_(p2p_set_firmware: failed to update device address|p2p_create_p2pdev: set p2p_disc error|cfg80211_add_iface: add iface p2p-dev-)
+25	(nl80211: Failed to create a P2P/NAN Device interface|Failed to create interface p2p-dev-).*
+33	Bluetooth: hci0: HCI Read Transmit Power Level command is advertised, but not supported
+35	t2bce_[a-z]+: module is from the staging directory
+36	ENERGY_PERF_BIAS: Set to 'normal', was 'performance'
+37	TCP: enp3s0: Driver has suspect GRO implementation
+38	dbus-broker-launch\[[0-9]+\]: Activation request for '[^']+' failed\.|Activation request for '[^']+' failed\.
+38	Failed to acquire peer PID: No such process
+39	kauditd_printk_skb: [0-9]+ callbacks suppressed
+40	^BUG: sleeping function called from invalid context .* \| .*dcn30_clock_source_create\+
+41	^\*+ \| .*IOMMU DebugFS SUPPORT HAS BEEN ENABLED IN THIS KERNEL
+42	brcmfmac: brcmf_(fw_alloc_request: using brcm/brcmfmac|c_process_txcap_blob: TxCap blob found, loading|c_preinit_dcmds: Firmware: BCM)

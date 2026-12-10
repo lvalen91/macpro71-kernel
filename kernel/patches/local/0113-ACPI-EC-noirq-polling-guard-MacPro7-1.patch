@@ -1,0 +1,72 @@
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Subject: [PATCH] ACPI: EC: guard time between status reads in noirq polling on the Apple Mac Pro 7,1
+
+While interrupts are blocked (early boot until "EC: interrupt unblocked",
+suspend/resume noirq) ec.c sets polling_guard = 0 and reads EC_SC in a
+tight loop. On the Mac Pro 7,1 the EC (T2 behind eSPI) then leaves IBF
+set until the transaction times out; every _PSW/_REG access in that
+window returns AE_TIME (11 per boot). GPE-driven transactions later in
+the same boot complete.
+
+Add acpi.ec_noirq_guard (us; 0 = none, as upstream; -1 = platform
+default) and set it to 550 us on the Mac Pro 7,1, the guard the driver
+already uses outside noirq. Raise the quirk's transaction timeout from
+10 ms to 30 ms: guarded polling advances one step per jiffy and a write
+needs four steps.
+
+Hypothesis, not verified: needs one boot. acpi.ec_noirq_guard=0 restores
+the old behaviour for an A/B test. Applies on top of 0101 + 0108.
+---
+--- a/drivers/acpi/ec.c	2026-12-10 09:34:09.950567511 -0900
++++ b/drivers/acpi/ec.c	2026-12-10 09:34:09.960589804 -0900
+@@ -140,6 +140,10 @@
+ module_param_named(ec_macpro71_burst, ec_no_burst_off, bool, 0444);
+ MODULE_PARM_DESC(ec_macpro71_burst, "Keep EC burst mode on the Mac Pro 7,1 (disables the no-burst quirk)");
+ 
++static int ec_noirq_guard __read_mostly = -1;
++module_param(ec_noirq_guard, int, 0444);
++MODULE_PARM_DESC(ec_noirq_guard, "Guard time(us) between EC accesses while interrupts are blocked (0: none, -1: platform default)");
++
+ static bool ec_no_wakeup __read_mostly;
+ module_param(ec_no_wakeup, bool, 0644);
+ MODULE_PARM_DESC(ec_no_wakeup, "Do not wake up from suspend-to-idle");
+@@ -1026,7 +1030,7 @@
+ 
+ 	spin_lock_irqsave(&ec->lock, flags);
+ 	ec->busy_polling = true;
+-	ec->polling_guard = 0;
++	ec->polling_guard = ec_noirq_guard > 0 ? ec_noirq_guard : 0;
+ 	ec_log_drv("interrupt blocked");
+ 	spin_unlock_irqrestore(&ec->lock, flags);
+ }
+@@ -1440,7 +1444,7 @@
+ 	INIT_WORK(&ec->work, acpi_ec_event_handler);
+ 	ec->timestamp = jiffies;
+ 	ec->busy_polling = true;
+-	ec->polling_guard = 0;
++	ec->polling_guard = ec_noirq_guard > 0 ? ec_noirq_guard : 0;
+ 	ec->gpe = -1;
+ 	ec->irq = -1;
+ 	return ec;
+@@ -1972,8 +1976,19 @@
+ static int ec_short_delay(const struct dmi_system_id *id)
+ {
+ 	if (ec_delay == ACPI_EC_DELAY) {
+-		pr_debug("Detected Mac Pro 7,1, using a 10 ms EC timeout.\n");
+-		ec_delay = 10;
++		pr_debug("Detected Mac Pro 7,1, using a 30 ms EC timeout.\n");
++		ec_delay = 30;
++	}
++	/*
++	 * The EC is emulated by the T2 behind eSPI. While interrupts are
++	 * blocked the driver reads EC_SC in a loop with no guard time, and
++	 * the EC then leaves IBF set for the whole timeout. Leave it a gap
++	 * between status reads, as the driver does once interrupts are on.
++	 */
++	if (ec_noirq_guard < 0) {
++		ec_noirq_guard = ACPI_EC_UDELAY_POLL;
++		pr_info("Detected Mac Pro 7,1, EC noirq polling guard %d us\n",
++			ec_noirq_guard);
+ 	}
+ 	/*
+ 	 * The T2 EC answers GPE-driven transactions, but every access made

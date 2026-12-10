@@ -1,0 +1,75 @@
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Subject: [PATCH] Bluetooth: hci_bcm: report the Apple ACPI power path instead of missing-GPIO warnings
+
+On Intel Macs the controller's _CRS declares only the UART. Power and wake
+are ACPI methods (BTPU/BTPD/BTLP, and BTRB for the boot-mode strap on
+MacPro7,1) that bcm_apple_get_resources() looks up. The generic ACPI probe
+still checked for GPIO resources first and warned "Unexpected ACPI
+gpio_int_idx: -1", "Unexpected number of ACPI GPIOs: 0", and the serdev probe
+warned "No reset resource, using default baud rate", although no GPIO is
+expected and power control is present.
+
+On Apple machines with no GPIO/IRQ in _CRS, skip the GPIO expectations and
+let bcm_apple_get_resources() report what it found ("Apple: power via ACPI
+BTPU/BTPD, wake via BTLP, boot mode via BTRB"); warn if the methods are
+missing. The reset-resource warning applies only to the GPIO power path. The
+baud fallback (oper_speed = init_speed) is unchanged.
+
+Tested 2026-12-10 on macpro6 + 0114 + 0115 by module reload: one info line,
+no GPIO warnings, flash firmware v91 up, LE + BR/EDR scan OK.
+
+---
+--- a/drivers/bluetooth/hci_bcm.c	2026-12-10 10:52:03.632584866 -0900
++++ b/drivers/bluetooth/hci_bcm.c	2026-12-10 10:52:03.633509056 -0900
+@@ -1152,6 +1152,9 @@
+ 	dev->set_device_wakeup = bcm_apple_set_device_wakeup;
+ 	dev->set_shutdown = bcm_apple_set_shutdown;
+ 
++	dev_info(dev->dev, "Apple: power via ACPI BTPU/BTPD, wake via BTLP%s\n",
++		 dev->btrb ? ", boot mode via BTRB" : "");
++
+ 	return 0;
+ }
+ #else
+@@ -1209,8 +1212,11 @@
+ 
+ 	dev->name = dev_name(dev->dev);
+ 
+-	if (x86_apple_machine && !bcm_apple_get_resources(dev))
+-		return 0;
++	if (x86_apple_machine) {
++		if (!bcm_apple_get_resources(dev))
++			return 0;
++		dev_warn(dev->dev, "Apple: ACPI power methods not found, trying GPIOs\n");
++	}
+ 
+ 	dev->txco_clk = bcm_get_txco(dev->dev);
+ 	if (IS_ERR(dev->txco_clk))
+@@ -1311,6 +1317,14 @@
+ 	 * only 2 GPIO resources, we use the irq-last mapping for this, since
+ 	 * we already have an irq the 3th / last mapping will not be used.
+ 	 */
++	/*
++	 * Intel Macs declare only the UART in _CRS: power and wake are
++	 * ACPI methods (BTPU/BTPD/BTLP), looked up by
++	 * bcm_apple_get_resources(), which reports what it finds.
++	 */
++	if (x86_apple_machine && !dev->irq && !dev->gpio_count)
++		return 0;
++
+ 	if (dev->irq)
+ 		gpio_mapping = acpi_bcm_int_last_gpios;
+ 	else if (dev->gpio_int_idx == 0)
+@@ -1658,8 +1672,10 @@
+ 		return err;
+ 
+ 	if (!bcmdev->shutdown) {
+-		dev_warn(&serdev->dev,
+-			 "No reset resource, using default baud rate\n");
++		/* Apple machines switch power with ACPI methods, not a GPIO */
++		if (bcmdev->set_shutdown == bcm_gpio_set_shutdown)
++			dev_warn(&serdev->dev,
++				 "No reset resource, using default baud rate\n");
+ 		bcmdev->oper_speed = bcmdev->init_speed;
+ 	}
+ 

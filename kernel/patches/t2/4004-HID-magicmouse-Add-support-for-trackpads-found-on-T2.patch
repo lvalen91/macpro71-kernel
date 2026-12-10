@@ -306,8 +306,8 @@ index f2683800b..4ee2ce7ef 100644
  	if ((id->bus == BUS_SPI || id->bus == BUS_HOST) && id->vendor == SPI_VENDOR_ID_APPLE &&
 -	    hdev->type != HID_TYPE_SPI_MOUSE)
 -		return -ENODEV;
-+ 	    hdev->type != HID_TYPE_SPI_MOUSE)
-+ 		return -ENODEV;
++	    hdev->type != HID_TYPE_SPI_MOUSE)
++		return -ENODEV;
 +
 +	switch (id->product) {
 +	case USB_DEVICE_ID_APPLE_WELLSPRINGT2_J140K:

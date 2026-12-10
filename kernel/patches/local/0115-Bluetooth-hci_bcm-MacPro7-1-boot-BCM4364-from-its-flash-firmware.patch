@@ -1,0 +1,248 @@
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Subject: [PATCH] Bluetooth: hci_bcm: MacPro7,1: start the BCM4364B3 from its serial flash firmware
+
+macOS never downloads firmware into this controller on a normal boot: Apple's
+firmware (v91) lives in the controller's serial flash. The ACPI method BTRB
+drives a boot-mode strap that the controller samples at power up; bluetoothd
+selects flash boot, power cycles the controller and opens the UART at
+3000000 baud. The non-Darwin _CRS of the UART child calls BTRB(One), which
+selects ROM boot (115200 baud, lmp_subver 0x1111), the state Linux has always
+used. The BCM4364B3 MiniDriver/Updater .hex files in macOS are a serial-flash
+programmer (BlueTool), not a RAM patch, and must not be loaded as .hcd.
+
+On MacPro7,1, follow the macOS order before every power up: BTRB(0)
+(flash boot strap), BT_WAKE asserted, BTPD then BTPU, since the strap is only
+sampled at power up and the firmware may leave the controller powered in ROM
+mode. Run the UART at 3000000 from the start, wait 500 ms before the first
+command (after a ROM -> flash change, i.e. host 115200 -> 3000000 through
+Apple's USB-serial bridge, the first command is lost: 0 and 100 ms failed
+8/8 and 3/3, 200/300/500/1500 ms passed 3/3 each), and treat the controller
+as having its firmware loaded:
+no patch file lookup, no early or late baudrate command (an early 0xfc18
+was sent before the flash firmware was up and timed out). Nothing is written
+to the controller. hci_uart.apple_flash_boot=0 restores ROM boot; the
+parameter is writable at runtime and applies at the next power up.
+
+At power down the flash-booted controller emits one stray byte (0xfc) on the
+UART as BT_REG_ON drops; it was fed to the H4 parser and logged "Frame
+reassembly failed (-84)". bcm_close() now marks the power down and
+bcm_recv() discards (with a debug hex dump) what arrives after that point.
+
+Tested 2026-12-10 on macpro6 + 0114 by module reload and serial0-0 rebind:
+- apple_flash_boot=0: unchanged ROM boot, "BCM4362A2 (000.017.017) build 0000"
+- apple_flash_boot=1: "BCM4364B3 Trinidad Olympic GEN (MFG)",
+  "BCM (001.016.091) build 0115", Apple-OUI address from the controller,
+  LE + BR/EDR scan OK, no 0xfc18 timeout, no patch lookup, no reassembly
+  error over 3 rebinds (dyndbg shows the dropped 0xfc byte each time).
+- ROM -> flash rebind 8/8, flash -> flash 4/4, fresh module load from ROM
+  (boot-like) 3/3, with the final code.
+- LE Read Transmit Power (0x204b) is advertised but rejected (status 0x01) by
+  both ROM and flash firmware: the existing t2 MacPro7,1 quirk is correct.
+Known difference: the flash firmware advertises LE 1M only (ROM: LE 1M + 2M).
+
+Static analysis of BlueTool/bluetoothd/SSDT: research notes
+bluetool-bcm4364b3.md (not in this repository).
+
+---
+--- a/drivers/bluetooth/hci_bcm.c	2026-12-10 10:08:05.424402000 -0900
++++ b/drivers/bluetooth/hci_bcm.c	2026-12-10 10:50:55.655997707 -0900
+@@ -85,6 +85,8 @@
+  * @btlp: Apple ACPI method to toggle BT_WAKE pin ("Bluetooth Low Power")
+  * @btpu: Apple ACPI method to drive BT_REG_ON pin high ("Bluetooth Power Up")
+  * @btpd: Apple ACPI method to drive BT_REG_ON pin low ("Bluetooth Power Down")
++ * @btrb: Apple ACPI method to select ROM boot (1) or serial flash boot (0);
++ *	sampled by the controller at power up ("Bluetooth ROM Boot")
+  * @gpio_count: internal counter for GPIO resources associated with ACPI device
+  * @gpio_int_idx: index in _CRS for GpioInt() resource
+  * @txco_clk: external reference frequency clock used by Bluetooth device
+@@ -123,7 +125,7 @@
+ 	int			(*set_device_wakeup)(struct bcm_device *, bool);
+ 	int			(*set_shutdown)(struct bcm_device *, bool);
+ #ifdef CONFIG_ACPI
+-	acpi_handle		btlp, btpu, btpd;
++	acpi_handle		btlp, btpu, btpd, btrb;
+ 	int			gpio_count;
+ 	int			gpio_int_idx;
+ #endif
+@@ -147,6 +149,7 @@
+ 	bool			drive_rts_on_open;
+ 	bool			no_uart_clock_set;
+ 	bool			use_autobaud_mode;
++	bool			apple_flash_booted;
+ 	u8			pcm_int_params[5];
+ 	u32			max_autobaud_speed;
+ };
+@@ -157,8 +160,14 @@
+ 	struct sk_buff_head	txq;
+ 
+ 	struct bcm_device	*dev;
++	bool			powering_down;
+ };
+ 
++/* Apple MacPro7,1 BCM4364: ROM vs serial flash boot (see bcm_apple_set_shutdown) */
++#define BCM_APPLE_FLASH_BOOT_SPEED	3000000
++#define BCM_APPLE_ROM_BOOT_SPEED	115200
++#define BCM_APPLE_FLASH_BOOT_SETTLE_MS	500
++
+ /* List of BCM BT UART devices */
+ static DEFINE_MUTEX(bcm_device_lock);
+ static LIST_HEAD(bcm_device_list);
+@@ -489,6 +498,9 @@
+ 		else if (bcm->dev->drive_rts_on_open)
+ 			hci_uart_set_flow_control(hu, true);
+ 
++		/* May update init_speed/oper_speed (Apple boot mode strap) */
++		err = bcm_gpio_set_power(bcm->dev, true);
++
+ 		if (bcm->dev->use_autobaud_mode && bcm->dev->max_autobaud_speed)
+ 			hu->init_speed = min(bcm->dev->oper_speed, bcm->dev->max_autobaud_speed);
+ 		else
+@@ -497,11 +509,15 @@
+ 		/* If oper_speed is set, ldisc/serdev will set the baudrate
+ 		 * before calling setup()
+ 		 */
+-		if (!bcm->dev->no_early_set_baudrate && !bcm->dev->use_autobaud_mode)
++		/*
++		 * A controller started from its flash firmware already runs
++		 * at init_speed == oper_speed; a baudrate command sent before
++		 * that firmware is up only times out.
++		 */
++		if (!bcm->dev->no_early_set_baudrate && !bcm->dev->use_autobaud_mode &&
++		    !bcm->dev->apple_flash_booted)
+ 			hu->oper_speed = bcm->dev->oper_speed;
+ 
+-		err = bcm_gpio_set_power(bcm->dev, true);
+-
+ 		if (bcm->dev->drive_rts_on_open)
+ 			hci_uart_set_flow_control(hu, false);
+ 
+@@ -544,6 +560,12 @@
+ 	}
+ 
+ 	if (bdev) {
++		/*
++		 * Bytes that arrive while BT_REG_ON drops are not HCI
++		 * traffic; see bcm_recv().
++		 */
++		WRITE_ONCE(bcm->powering_down, true);
++
+ 		if (IS_ENABLED(CONFIG_PM) && bdev->irq_acquired) {
+ 			devm_free_irq(bdev->dev, bdev->irq, bdev);
+ 			device_init_wakeup(bdev->dev, false);
+@@ -591,6 +613,29 @@
+ 	hu->hdev->set_diag = bcm_set_diag;
+ 	hu->hdev->set_bdaddr = btbcm_set_bdaddr;
+ 
++	if (bcm->dev && bcm->dev->apple_flash_booted) {
++		/*
++		 * The complete firmware runs from the controller's serial
++		 * flash and the UART already runs at the operating speed:
++		 * there is no patch to download and no speed to change.
++		 */
++		fw_load_done = true;
++		/*
++		 * The first command after a ROM boot -> flash boot change
++		 * (host UART 115200 -> 3000000 through Apple's USB-serial
++		 * bridge) is lost unless the controller is left alone for a
++		 * while: measured 0 and 100 ms fail, 200 ms and more pass.
++		 * At boot the host speed always changes.
++		 */
++		msleep(BCM_APPLE_FLASH_BOOT_SETTLE_MS);
++		err = btbcm_initialize(hu->hdev, &fw_load_done, use_autobaud_mode);
++		if (err)
++			return err;
++		btbcm_check_bdaddr(hu->hdev);
++		hci_set_quirk(hu->hdev, HCI_QUIRK_STRICT_DUPLICATE_FILTER);
++		goto finish;
++	}
++
+ 	err = btbcm_initialize(hu->hdev, &fw_load_done, use_autobaud_mode);
+ 	if (err)
+ 		return err;
+@@ -648,6 +693,7 @@
+ 	if (err)
+ 		return err;
+ 
++finish:
+ 	/* Some devices ship with the controller default address.
+ 	 * Allow the bootloader to set a valid address through the
+ 	 * device tree.
+@@ -707,6 +753,14 @@
+ 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
+ 		return -EUNATCH;
+ 
++	if (READ_ONCE(bcm->powering_down)) {
++		bt_dev_dbg(hu->hdev, "dropped %d bytes received during power down",
++			   count);
++		print_hex_dump_debug("hci_bcm power-down rx: ", DUMP_PREFIX_OFFSET,
++				     16, 1, data, min(count, 64), false);
++		return count;
++	}
++
+ 	bcm->rx_skb = h4_recv_buf(hu, bcm->rx_skb, data, count,
+ 				  bcm_recv_pkts, ARRAY_SIZE(bcm_recv_pkts));
+ 	if (IS_ERR(bcm->rx_skb)) {
+@@ -1011,8 +1065,51 @@
+ 	return 0;
+ }
+ 
++/*
++ * Apple UART controllers with a serial flash (BCM4364 on MacPro7,1) carry
++ * their complete firmware in that flash. A strap, driven by the ACPI method
++ * BTRB, selects at power up whether the ROM (115200 baud, no patches) or the
++ * flash image (3000000 baud) is started. The non-Darwin _CRS of the UART
++ * child device calls BTRB(1), so the strap has to be set again before each
++ * power up. Nothing is written to the controller.
++ */
++static bool apple_flash_boot = true;
++module_param(apple_flash_boot, bool, 0644);
++MODULE_PARM_DESC(apple_flash_boot,
++		 "Apple: start the controller from its serial flash firmware instead of ROM");
++
++
+ static int bcm_apple_set_shutdown(struct bcm_device *dev, bool powered)
+ {
++	if (powered && dev->btrb) {
++		bool flash = apple_flash_boot;
++
++		if (ACPI_FAILURE(acpi_execute_simple_method(dev->btrb, NULL,
++							    !flash))) {
++			dev_warn(dev->dev, "BTRB failed, assuming ROM boot\n");
++			flash = false;
++		}
++
++		dev->init_speed = flash ? BCM_APPLE_FLASH_BOOT_SPEED :
++					  BCM_APPLE_ROM_BOOT_SPEED;
++		dev->oper_speed = dev->init_speed;
++		dev->apple_flash_booted = flash;
++
++		/*
++		 * Same order as macOS bluetoothd: strap, BT_WAKE asserted,
++		 * then a full power cycle (BTRS = BTPD + BTPU). The strap is
++		 * only sampled at power up, and the firmware may have left
++		 * the controller powered in ROM mode.
++		 */
++		if (flash) {
++			if (ACPI_FAILURE(acpi_execute_simple_method(dev->btlp,
++								    NULL, 0)) ||
++			    ACPI_FAILURE(acpi_evaluate_object(dev->btpd, NULL,
++							      NULL, NULL)))
++				return -EIO;
++		}
++	}
++
+ 	if (ACPI_FAILURE(acpi_evaluate_object(powered ? dev->btpu : dev->btpd,
+ 					      NULL, NULL, NULL)))
+ 		return -EIO;
+@@ -1047,6 +1144,11 @@
+ 	    obj->buffer.length == 8)
+ 		dev->init_speed = *(u64 *)obj->buffer.pointer;
+ 
++	/* Optional: only controllers with a serial flash have the strap */
++	if (!dmi_match(DMI_PRODUCT_NAME, "MacPro7,1") ||
++	    ACPI_FAILURE(acpi_get_handle(control, "BTRB", &dev->btrb)))
++		dev->btrb = NULL;
++
+ 	dev->set_device_wakeup = bcm_apple_set_device_wakeup;
+ 	dev->set_shutdown = bcm_apple_set_shutdown;
+ 

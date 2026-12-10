@@ -1,0 +1,112 @@
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Subject: [PATCH] Bluetooth: btbcm/hci_bcm: set the Apple EFI address when the controller runs ROM firmware
+
+The Mac Pro 7,1 UART BCM4364B3 (lmp_subver 0x1111, "BCM4362A2") has no
+Linux patch file and runs its ROM firmware. bcm_setup() then returned
+before btbcm_finalize(), so btbcm_check_bdaddr() never ran: the
+controller kept the ROM placeholder AA:AA:AA:AA:AA:AA as a "valid"
+public address, and HCI_QUIRK_INVALID_BDADDR was never set.
+
+Run the address check on the ROM-firmware path too, and on Apple
+machines fall back to the bluetoothInternalControllerInfo EFI variable
+(GUID 7c436110-ab2a-4bbb-a880-fe41995c9f82), whose last six bytes hold
+the address, most significant byte first (Apple OUI first on this
+machine). macOS programs the same address at boot (BlueTool "Set
+BDADDR").
+
+Tested 2026-12-10 on macpro6 by reloading btbcm/hci_uart built from
+this patch: "BCM: Using EFI device address", controller address changed
+from AA:AA:AA:AA:AA:AA to the Apple-OUI address, LE + BR/EDR scan OK.
+
+---
+diff -ru a/drivers/bluetooth/btbcm.c b/drivers/bluetooth/btbcm.c
+--- a/drivers/bluetooth/btbcm.c	2026-12-10 09:48:52.145044023 -0900
++++ b/drivers/bluetooth/btbcm.c	2026-12-10 09:49:05.300530436 -0900
+@@ -38,6 +38,44 @@
+ typedef char bcm_fw_name[BCM_FW_NAME_LEN];
+ 
+ #ifdef CONFIG_EFI
++/*
++ * Intel Macs store the internal controller's address in the Apple
++ * variable bluetoothInternalControllerInfo; macOS programs it into the
++ * controller at boot. The UART BCM4364 on T2 Macs reports the ROM
++ * placeholder AA:AA:AA:AA:AA:AA until the host sets it. The last six
++ * bytes of the variable hold the address, most significant byte first.
++ */
++static int btbcm_read_apple_bdaddr(bdaddr_t *bdaddr)
++{
++	efi_guid_t guid = EFI_GUID(0x7c436110, 0xab2a, 0x4bbb, 0xa8, 0x80,
++				   0xfe, 0x41, 0x99, 0x5c, 0x9f, 0x82);
++	static const u8 zero[6], ones[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	efi_status_t status;
++	unsigned long len;
++	u8 buf[64];
++	int i;
++
++	if (!dmi_match(DMI_SYS_VENDOR, "Apple Inc."))
++		return -ENODEV;
++
++	len = sizeof(buf);
++	status = efi.get_variable(L"bluetoothInternalControllerInfo", &guid,
++				  NULL, &len, buf);
++	if (status != EFI_SUCCESS)
++		return -ENXIO;
++
++	if (len < 6)
++		return -EIO;
++
++	if (!memcmp(buf + len - 6, zero, 6) || !memcmp(buf + len - 6, ones, 6))
++		return -EINVAL;
++
++	for (i = 0; i < 6; i++)
++		bdaddr->b[i] = buf[len - 1 - i];
++
++	return 0;
++}
++
+ static int btbcm_set_bdaddr_from_efi(struct hci_dev *hdev)
+ {
+ 	efi_guid_t guid = EFI_GUID(0x74b00bd9, 0x805a, 0x4d61, 0xb5, 0x1f,
+@@ -52,13 +90,18 @@
+ 
+ 	len = sizeof(efi_bdaddr);
+ 	status = efi.get_variable(L"BDADDR", &guid, NULL, &len, &efi_bdaddr);
+-	if (status != EFI_SUCCESS)
+-		return -ENXIO;
++	if (status != EFI_SUCCESS) {
++		ret = btbcm_read_apple_bdaddr(&bdaddr);
++		if (ret)
++			return ret;
++		goto set;
++	}
+ 
+ 	if (len != sizeof(efi_bdaddr))
+ 		return -EIO;
+ 
+ 	baswap(&bdaddr, &efi_bdaddr);
++set:
+ 
+ 	ret = btbcm_set_bdaddr(hdev, &bdaddr);
+ 	if (ret)
+diff -ru a/drivers/bluetooth/hci_bcm.c b/drivers/bluetooth/hci_bcm.c
+--- a/drivers/bluetooth/hci_bcm.c	2026-12-10 09:48:52.145095416 -0900
++++ b/drivers/bluetooth/hci_bcm.c	2026-12-10 09:49:05.300632547 -0900
+@@ -595,8 +595,17 @@
+ 	if (err)
+ 		return err;
+ 
+-	if (!fw_load_done)
++	if (!fw_load_done) {
++		/*
++		 * The controller runs its ROM firmware. It still has to be
++		 * given its address: without this check a placeholder such
++		 * as AA:AA:AA:AA:AA:AA stays in use and is not flagged.
++		 */
++		btbcm_check_bdaddr(hu->hdev);
++		if (hci_test_quirk(hu->hdev, HCI_QUIRK_INVALID_BDADDR))
++			hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
+ 		return 0;
++	}
+ 
+ 	/* Init speed if any */
+ 	if (bcm->dev && bcm->dev->init_speed)
