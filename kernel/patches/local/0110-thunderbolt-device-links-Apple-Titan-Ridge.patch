@@ -1,0 +1,18 @@
+Subject: [PATCH] thunderbolt: Add device links for Apple machines with Titan Ridge (backport)
+
+Functional backport of mainline 03364ca8c472 (7.4-rc1) to the 7.3
+tb_apple_add_links() in tb.c. Removes "device links to tunneled native
+ports are missing!" (x4) and orders resume of tunneled PCIe ports after
+the NHI.
+---
+--- a/drivers/thunderbolt/tb.c	2026-12-09 14:13:06.275812842 -0900
++++ b/drivers/thunderbolt/tb.c	2026-12-09 14:13:31.311860305 -0900
+@@ -3355,6 +3355,8 @@
+ 	case PCI_DEVICE_ID_INTEL_CACTUS_RIDGE_4C:
+ 	case PCI_DEVICE_ID_INTEL_FALCON_RIDGE_2C_NHI:
+ 	case PCI_DEVICE_ID_INTEL_FALCON_RIDGE_4C_NHI:
++	case PCI_DEVICE_ID_INTEL_TITAN_RIDGE_2C_NHI:
++	case PCI_DEVICE_ID_INTEL_TITAN_RIDGE_4C_NHI:
+ 		break;
+ 	default:
+ 		return false;

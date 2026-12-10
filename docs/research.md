@@ -142,6 +142,24 @@ All four controllers sit behind the PEX8796 switch (`14:00.0`, downstream `15:09
 
 macpro5 is now the default; macpro4 and macpro3 stay installed as fallbacks.
 
+## macpro6 first boot (2026-12-10)
+
+Test boot first: macpro5 with `ec.c` dynamic debug. Every early EC transaction (1.1-1.7 s) used burst mode; the EC kept IBF set and the driver timed out. Some burst acks were 0x00/0xf5 instead of 0x90. Non-burst transactions at 15 s were clean.
+
+| Check | Result |
+|---|---|
+| 0108 | Burst mode off ("not using EC burst mode"), but `cmd 0x80`/`0x81` still time out from 1.23 s to 1.71 s with `EC_SC=0x0a` (IBF stuck). `AE_TIME` x22 in `_PSW` (ARPT, XGBE x2, XHC2-7) and `EC._REG` x2, as on macpro5. Burst mode is not the cause: the EC does not accept input before ~1.7 s |
+| 0109 | No `dc_helper.c` WARNING (macpro5: 1) |
+| 0110 | No "device links to tunneled native ports are missing" (macpro5: 4); four TB domains |
+| 0111 | 0 AER errors (macpro5: 52, Polaris/PLX burst) |
+| 0112 | No oops; BT up (`BCM4362A2.hcd` still missing, as before) |
+| `SPI_INTEL_PCI` off | No spi-nor JEDEC error |
+| Other | 0 DMAR faults; .233, thermald, `/boot/efi` OK; no failed units. Kernel 7.15 s, `graphical.target` at 12.9 s (`NetworkManager-wait-online` 7.6 s) |
+
+Remaining warnings: EC `AE_TIME`, brcmfmac P2P device (`-52`), `amdgpu: Failed to populate edc leakage registers`, CPA W^X (ITS thunk), staging `t2bce_*` taint, `hci_uart_bcm` ACPI GPIO notes.
+
+macpro6 is now the default; macpro5 and macpro4 stay installed as fallbacks.
+
 ## Fans
 
 - Map: F0 rear blower (RAM, PSU, flash); F1 W6900X; F2 580X; F3 CPU.

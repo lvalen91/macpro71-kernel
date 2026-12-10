@@ -1,0 +1,20 @@
+Subject: [PATCH] Bluetooth: hci_bcm: do not disable absent regulators on the power-on error path (DRAFT)
+
+Intel Macs use bcm_apple_get_resources() and have no supplies. The normal
+paths check dev->supplies[0].supply, the err_regulator_disable label does
+not: when BTPU fails (seen with the EC region unhandled, V11 boot) the
+kernel oopses in regulator_bulk_disable(). Still unguarded in mainline.
+
+Fixes: 62611abc8f37 ("Bluetooth: hci_bcm: Fix empty regulator supplies for Intel Macs")
+---
+--- a/drivers/bluetooth/hci_bcm.c	2026-12-09 14:21:15.492098892 -0900
++++ b/drivers/bluetooth/hci_bcm.c	2026-12-09 14:21:15.503895013 -0900
+@@ -313,7 +313,7 @@
+ 	if (powered && !dev->res_enabled)
+ 		clk_disable_unprepare(dev->lpo_clk);
+ err_regulator_disable:
+-	if (powered && !dev->res_enabled)
++	if (powered && !dev->res_enabled && dev->supplies[0].supply)
+ 		regulator_bulk_disable(BCM_NUM_SUPPLIES, dev->supplies);
+ 	return err;
+ }

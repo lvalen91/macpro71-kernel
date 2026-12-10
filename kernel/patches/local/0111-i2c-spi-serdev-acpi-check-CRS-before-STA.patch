@@ -1,0 +1,63 @@
+Subject: [PATCH] i2c/spi/serdev: ACPI: skip devices without _CRS before evaluating _STA (DRAFT)
+
+Each controller with an ACPI companion walks the whole namespace and
+evaluates _STA of every device before looking at its resources. On the
+Mac Pro 7,1 the DSDT declares switch ports DS00..DS1F under PC03.BR3A.US00
+and PC04.MCP0.US00 whose _STA reads the PCI vendor ID through a PCI_Config
+region. The ports do not exist (12:00.0 is a GPU, not a switch), ARI
+forwarding sends the config reads to the GPU, and it logs AER UnsupReq:
+about 40 lines when i2c_i801, the T2 UART and intel-spi register.
+A device without _CRS cannot be an I2C/SPI/UART slave, so skip it first.
+No upstream equivalent found.
+---
+--- a/drivers/i2c/i2c-core-acpi.c	2026-12-09 14:13:06.279696675 -0900
++++ b/drivers/i2c/i2c-core-acpi.c	2026-12-09 14:13:31.311965126 -0900
+@@ -143,6 +143,14 @@
+ 	struct list_head resource_list;
+ 	int ret;
+ 
++	/*
++	 * A I2C slave needs a _CRS. Skip everything else before _STA is
++	 * evaluated: _STA can have side effects (on the Mac Pro 7,1 it reads the
++	 * PCI config space of absent switch ports, which logs AER errors).
++	 */
++	if (!acpi_has_method(adev->handle, METHOD_NAME__CRS))
++		return -ENODEV;
++
+ 	if (acpi_bus_get_status(adev))
+ 		return -EINVAL;
+ 
+--- a/drivers/spi/spi.c	2026-12-09 14:13:06.283494570 -0900
++++ b/drivers/spi/spi.c	2026-12-09 14:13:31.312240487 -0900
+@@ -3239,6 +3239,14 @@
+ {
+ 	struct spi_device *spi;
+ 
++	/*
++	 * A SPI slave needs a _CRS. Skip everything else before _STA is
++	 * evaluated: _STA can have side effects (on the Mac Pro 7,1 it reads the
++	 * PCI config space of absent switch ports, which logs AER errors).
++	 */
++	if (!acpi_has_method(adev->handle, METHOD_NAME__CRS))
++		return AE_OK;
++
+ 	if (acpi_bus_get_status(adev) || !adev->status.present ||
+ 	    acpi_device_enumerated(adev))
+ 		return AE_OK;
+--- a/drivers/tty/serdev/core.c	2026-12-09 14:13:06.287416495 -0900
++++ b/drivers/tty/serdev/core.c	2026-12-09 14:13:31.312370161 -0900
+@@ -665,6 +665,14 @@
+ 	struct acpi_serdev_lookup lookup;
+ 	int ret;
+ 
++	/*
++	 * A serdev slave needs a _CRS. Skip everything else before _STA is
++	 * evaluated: _STA can have side effects (on the Mac Pro 7,1 it reads the
++	 * PCI config space of absent switch ports, which logs AER errors).
++	 */
++	if (!acpi_has_method(adev->handle, METHOD_NAME__CRS))
++		return -ENODEV;
++
+ 	if (acpi_bus_get_status(adev) || !adev->status.present)
+ 		return -EINVAL;
+ 

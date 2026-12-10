@@ -1,0 +1,103 @@
+Subject: [PATCH] drm/amd/display: Fix aux timeout callback across engines (backport)
+
+Backport of drm-next 1671903aa19a (amd-staging-drm-next 5e6d3a550bc8),
+not in 7.3.y or 7.4-rc. All aux engines shared one static dce_aux_funcs;
+a DCN GPU (extended_aux_timeout_support) set configure_timeout in it and
+a DCE GPU probed later inherited the callback, whose DCE mask list has no
+AUX_RX_TIMEOUT_LEN fields: WARNING at dc_helper.c:53 on the Radeon Pro
+580X (DCE 11.2) after the W6900X (DCN 3.0) is probed.
+
+Fixes: f6040a439f9b ("drm/amd/display: configurable aux timeout support")
+Re-done by hand against 7.3.8 from the upstream file; compare with the
+upstream commit before use.
+---
+diff -ru a/drivers/gpu/drm/amd/display/dc/dce/dce_aux.c b/drivers/gpu/drm/amd/display/dc/dce/dce_aux.c
+--- a/drivers/gpu/drm/amd/display/dc/dce/dce_aux.c	2026-12-09 14:13:06.264089335 -0900
++++ b/drivers/gpu/drm/amd/display/dc/dce/dce_aux.c	2026-12-09 14:13:31.311581370 -0900
+@@ -592,11 +592,6 @@
+ 	return prev_timeout_val;
+ }
+ 
+-static struct dce_aux_funcs aux_functions = {
+-	.configure_timeout = NULL,
+-	.destroy = NULL,
+-};
+-
+ struct dce_aux *dce110_aux_engine_construct(struct aux_engine_dce110 *aux_engine110,
+ 		struct dc_context *ctx,
+ 		uint32_t inst,
+@@ -616,9 +611,11 @@
+ 
+ 	aux_engine110->mask = mask;
+ 	aux_engine110->shift = shift;
+-	aux_engine110->base.funcs = &aux_functions;
++	aux_engine110->base.funcs.configure_timeout = NULL;
++	aux_engine110->base.funcs.destroy = NULL;
++
+ 	if (is_ext_aux_timeout_configurable)
+-		aux_engine110->base.funcs->configure_timeout = &dce_aux_configure_timeout;
++		aux_engine110->base.funcs.configure_timeout = &dce_aux_configure_timeout;
+ 
+ 	return &aux_engine110->base;
+ }
+diff -ru a/drivers/gpu/drm/amd/display/dc/dce/dce_aux.h b/drivers/gpu/drm/amd/display/dc/dce/dce_aux.h
+--- a/drivers/gpu/drm/amd/display/dc/dce/dce_aux.h	2026-12-09 14:13:06.268077292 -0900
++++ b/drivers/gpu/drm/amd/display/dc/dce/dce_aux.h	2026-12-09 14:13:31.311463123 -0900
+@@ -238,6 +238,14 @@
+ 	SW_AUX_TIMEOUT_PERIOD_MULTIPLIER = 6
+ };
+ 
++struct dce_aux_funcs {
++	uint32_t (*configure_timeout)
++		(struct ddc_service *ddc,
++		 uint32_t timeout);
++	void (*destroy)
++		(struct aux_engine **ptr);
++};
++
+ struct dce_aux {
+ 	uint32_t inst;
+ 	struct ddc *ddc;
+@@ -247,7 +255,7 @@
+ 	uint32_t max_defer_write_retry;
+ 
+ 	bool acquire_reset;
+-	struct dce_aux_funcs *funcs;
++	struct dce_aux_funcs funcs;
+ };
+ 
+ struct dce110_aux_registers_mask {
+@@ -318,12 +326,4 @@
+ bool dce_aux_transfer_with_retries(struct ddc_service *ddc,
+ 		struct aux_payload *cmd);
+ 
+-struct dce_aux_funcs {
+-	uint32_t (*configure_timeout)
+-		(struct ddc_service *ddc,
+-		 uint32_t timeout);
+-	void (*destroy)
+-		(struct aux_engine **ptr);
+-};
+-
+ #endif
+diff -ru a/drivers/gpu/drm/amd/display/dc/link/protocols/link_ddc.c b/drivers/gpu/drm/amd/display/dc/link/protocols/link_ddc.c
+--- a/drivers/gpu/drm/amd/display/dc/link/protocols/link_ddc.c	2026-12-09 14:13:06.272093891 -0900
++++ b/drivers/gpu/drm/amd/display/dc/link/protocols/link_ddc.c	2026-12-09 14:13:31.311675253 -0900
+@@ -549,13 +549,13 @@
+ 		return true;
+ 
+ 	if (ddc->link->force_to_use_aux) {
+-		if (ddc->ctx->dc->res_pool->engines[ddc->link->aux_hw_inst]->funcs->configure_timeout) {
+-			ddc->ctx->dc->res_pool->engines[ddc->link->aux_hw_inst]->funcs->configure_timeout(ddc, timeout);
++		if (ddc->ctx->dc->res_pool->engines[ddc->link->aux_hw_inst]->funcs.configure_timeout) {
++			ddc->ctx->dc->res_pool->engines[ddc->link->aux_hw_inst]->funcs.configure_timeout(ddc, timeout);
+ 			result = true;
+ 		}
+ 	} else {
+-		if (ddc->ctx->dc->res_pool->engines[ddc_pin->pin_data->en]->funcs->configure_timeout) {
+-			ddc->ctx->dc->res_pool->engines[ddc_pin->pin_data->en]->funcs->configure_timeout(ddc, timeout);
++		if (ddc->ctx->dc->res_pool->engines[ddc_pin->pin_data->en]->funcs.configure_timeout) {
++			ddc->ctx->dc->res_pool->engines[ddc_pin->pin_data->en]->funcs.configure_timeout(ddc, timeout);
+ 			result = true;
+ 		}
+ 
