@@ -1,13 +1,21 @@
-From 452508e04734de692d83bc4d049b2db08be434e3 Mon Sep 17 00:00:00 2001
+From f6734bf45f5a7e48511f62ce477dd095deb307ac Mon Sep 17 00:00:00 2001
 From: Atharva Tiwari <atharvatiwarilinuxdev@gmail.com>
 Date: Mon, 5 Oct 2026 03:39:02 -0400
-Subject: [PATCH 13/14] hwmon: add support for x86 macs in macsmc-hwmon
+Subject: [PATCH 13/15] hwmon: add support for x86 macs in macsmc-hwmon
+
+Make macsmc-hwmon work on Intel Macs, as a replacement for
+the hwmon part of applesmc.
+
+Sensors now have readable names instead of raw keys like
+TA0P. It also adds power, current and voltage sensors that
+applesmc doesn't provide, and supports fan control on newer
+machines aswell.
 
 Signed-off-by: Atharva Tiwari <atharvatiwarilinuxdev@gmail.com>
 ---
  drivers/hwmon/Kconfig        |   5 +-
- drivers/hwmon/macsmc-hwmon.c | 813 ++++++++++++++++++++++++++++++++++-
- 2 files changed, 797 insertions(+), 21 deletions(-)
+ drivers/hwmon/macsmc-hwmon.c | 842 ++++++++++++++++++++++++++++++++++-
+ 2 files changed, 827 insertions(+), 20 deletions(-)
 
 diff --git a/drivers/hwmon/Kconfig b/drivers/hwmon/Kconfig
 index 48c30e907..8cab55f94 100644
@@ -30,7 +38,7 @@ index 48c30e907..8cab55f94 100644
  	  This driver can also be built as a module. If so, the module will
  	  be called macsmc-hwmon.
 diff --git a/drivers/hwmon/macsmc-hwmon.c b/drivers/hwmon/macsmc-hwmon.c
-index 2e74dcd66..6610dc98f 100644
+index 14b68cf8c..d531eb412 100644
 --- a/drivers/hwmon/macsmc-hwmon.c
 +++ b/drivers/hwmon/macsmc-hwmon.c
 @@ -2,7 +2,7 @@
@@ -42,16 +50,19 @@ index 2e74dcd66..6610dc98f 100644
   * measuring data from sensors across the SoC and machine. These include power,
   * temperature, voltage and current sensors. Some "sensors" actually expose
   * derived values. An example of this is the key PHPC, which is an estimate
-@@ -18,6 +18,8 @@
+@@ -18,6 +18,11 @@
   * Originally based on a concept by Jean-Francois Bortolotti <jeff@borto.fr>
   *
   * Copyright The Asahi Linux Contributors
 + *
 + * Copyright (C) 2026 Atharva Tiwari <atharvatiwarilinuxdev@gmail.com>
++ *
++ * Old macs fan control based on smcFanControl:
++ * Copyright (C) 2006 Hendrik Holtmann <holtmann@mac.com>
   */
  
  #include <linux/bitfield.h>
-@@ -47,7 +49,7 @@ MODULE_PARM_DESC(fan_control,
+@@ -47,7 +52,7 @@ MODULE_PARM_DESC(fan_control,
  struct macsmc_hwmon_sensor {
  	struct apple_smc_key_info info;
  	smc_key macsmc_key;
@@ -60,7 +71,7 @@ index 2e74dcd66..6610dc98f 100644
  	u32 attrs;
  };
  
-@@ -71,7 +73,8 @@ struct macsmc_hwmon_sensors {
+@@ -71,7 +76,8 @@ struct macsmc_hwmon_sensors {
  struct macsmc_hwmon_fans {
  	struct hwmon_channel_info channel_info;
  	struct macsmc_hwmon_fan *fans;
@@ -70,7 +81,7 @@ index 2e74dcd66..6610dc98f 100644
  };
  
  struct macsmc_hwmon {
-@@ -553,8 +556,8 @@ static int macsmc_hwmon_write_f32(struct apple_smc *smc, smc_key key, long value
+@@ -553,8 +559,8 @@ static int macsmc_hwmon_write_f32(struct apple_smc *smc, smc_key key, long value
  			val <<= 23 - exp;
  
  		fval = FIELD_PREP(FLT_SIGN_MASK, neg) |
@@ -81,7 +92,7 @@ index 2e74dcd66..6610dc98f 100644
  	}
  
  	return apple_smc_write_u32(smc, key, fval);
-@@ -599,6 +602,23 @@ static int macsmc_hwmon_read_fan(struct macsmc_hwmon *hwmon, u32 attr, int chan,
+@@ -599,6 +605,25 @@ static int macsmc_hwmon_read_fan(struct macsmc_hwmon *hwmon, u32 attr, int chan,
  	}
  }
  
@@ -94,6 +105,8 @@ index 2e74dcd66..6610dc98f 100644
 +	if (ret)
 +		return ret;
 +
++	buf = be16_to_cpu(buf);
++
 +	if (val)
 +		buf |= BIT(channel);
 +	else
@@ -105,7 +118,7 @@ index 2e74dcd66..6610dc98f 100644
  static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
  				  long val)
  {
-@@ -606,7 +626,8 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
+@@ -606,7 +631,8 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
  	long min, max;
  	int ret;
  
@@ -115,7 +128,7 @@ index 2e74dcd66..6610dc98f 100644
  		return -EOPNOTSUPP;
  
  	/*
-@@ -625,7 +646,10 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
+@@ -625,7 +651,10 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
  	if (val >= min && val <= max) {
  		if (!hwmon->fan.fans[channel].manual) {
  			/* Write 1 to mode key for manual control */
@@ -127,12 +140,8 @@ index 2e74dcd66..6610dc98f 100644
  						     &hwmon->fan.fans[channel].mode, 1);
  			if (ret < 0)
  				return ret;
-@@ -633,10 +657,13 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
- 			hwmon->fan.fans[channel].manual = true;
- 		}
- 		return macsmc_hwmon_write_key(hwmon->smc,
--					      &hwmon->fan.fans[channel].set, val);
-+					      &hwmon->fan.fans[channel].set, val) > 0;
+@@ -636,7 +665,10 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
+ 					      &hwmon->fan.fans[channel].set, val);
  	} else if (!val) {
  		if (hwmon->fan.fans[channel].manual) {
 -			ret = macsmc_hwmon_write_key(hwmon->smc,
@@ -143,7 +152,7 @@ index 2e74dcd66..6610dc98f 100644
  						     &hwmon->fan.fans[channel].mode, 0);
  			if (ret < 0)
  				return ret;
-@@ -697,10 +724,11 @@ static int macsmc_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
+@@ -697,10 +729,11 @@ static int macsmc_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
  }
  
  static umode_t macsmc_hwmon_fan_is_visible(const struct macsmc_hwmon_fan *fan,
@@ -157,7 +166,7 @@ index 2e74dcd66..6610dc98f 100644
  			return 0644;
  
  		return 0444;
-@@ -710,8 +738,8 @@ static umode_t macsmc_hwmon_fan_is_visible(const struct macsmc_hwmon_fan *fan,
+@@ -710,8 +743,8 @@ static umode_t macsmc_hwmon_fan_is_visible(const struct macsmc_hwmon_fan *fan,
  }
  
  static umode_t macsmc_hwmon_is_visible(const void *data,
@@ -168,7 +177,7 @@ index 2e74dcd66..6610dc98f 100644
  {
  	const struct macsmc_hwmon *hwmon = data;
  	struct macsmc_hwmon_sensor *sensor;
-@@ -730,7 +758,8 @@ static umode_t macsmc_hwmon_is_visible(const void *data,
+@@ -730,7 +763,8 @@ static umode_t macsmc_hwmon_is_visible(const void *data,
  		sensor = &hwmon->temp.sensors[channel];
  		break;
  	case hwmon_fan:
@@ -178,7 +187,7 @@ index 2e74dcd66..6610dc98f 100644
  	default:
  		return 0;
  	}
-@@ -800,6 +829,578 @@ static int macsmc_hwmon_create_sensor(struct device *dev, struct apple_smc *smc,
+@@ -800,6 +834,602 @@ static int macsmc_hwmon_create_sensor(struct device *dev, struct apple_smc *smc,
  	return 0;
  }
  
@@ -319,7 +328,7 @@ index 2e74dcd66..6610dc98f 100644
 +	{ "Filtered Power Supply 1 Proximity Temperature (TpFP)", SMC_KEY(TpFP) },
 +	{ "Filtered Vent Proximity Temperature (TVFP)", SMC_KEY(TVFP) },
 +	{ "Fin Stack Temperature (THFH)", SMC_KEY(THFH) },
-+	{ "GFX Memory Temperature (TG0M)", SMC_KEY(TG0M) },
++	{ "GFX 0 Memory Temperature (TG0M)", SMC_KEY(TG0M) },
 +	{ "GPU 0 Die Cooked Temperature (TG0D)", SMC_KEY(TG0D) },
 +	{ "GPU 0 Die Filtered And Adjusted Temperature (TG0F)", SMC_KEY(TG0F) },
 +	{ "GPU 0 Die Filtered Temperature (TG0E)", SMC_KEY(TG0E) },
@@ -342,6 +351,29 @@ index 2e74dcd66..6610dc98f 100644
 +	{ "GPU VR Proximity 2 Cooked Temperature (TG2P)", SMC_KEY(TG2P) },
 +	{ "GPU VR Proximity 2 Raw Temperature (TG2p)", SMC_KEY(TG2p) },
 +	{ "GPU VR Temperature (TGVP)", SMC_KEY(TGVP) },
++	{ "GFX 1 Memory Temperature (TJ0M)", SMC_KEY(TJ0M) },
++	{ "GPU 1 Die Cooked Temperature (TJ0D)", SMC_KEY(TJ0D) },
++	{ "GPU 1 Die Filtered And Adjusted Temperature (TJ0F)", SMC_KEY(TJ0F) },
++	{ "GPU 1 Die Filtered Temperature (TJ0E)", SMC_KEY(TJ0E) },
++	{ "GPU 1 Die Raw Temperature (TJ0d)", SMC_KEY(TJ0d) },
++	{ "GPU 1 Die Temperature Max Error (TJ0J)", SMC_KEY(TJ0J) },
++	{ "GPU 1 Die Temperature Trend (TJ0T)", SMC_KEY(TJ0T) },
++	{ "GPU 1 Proximity Cooked Temperature (TJ0P)", SMC_KEY(TJ0P) },
++	{ "GPU 1 Proximity Raw Temperature (TJ0p)", SMC_KEY(TJ0p) },
++	{ "GPU 1 AMD Die Digital Temperature (TJDD)", SMC_KEY(TJDD) },
++	{ "GPU 1 VR Proximity Cooked Temperature (TJ5P)", SMC_KEY(TJ5P) },
++	{ "GPU 1 VRAM Proximity Cooked Temperature (TJ4P)", SMC_KEY(TJ4P) },
++	{ "GPU 1 Die Analog Temperature (TJDF)", SMC_KEY(TJDF) },
++	{ "GPU 1 Digital Die Filtered Temperature (TJ1F)", SMC_KEY(TJ1F) },
++	{ "GPU 1 Digital Die Raw Temperature Without Offset (TJ1d)", SMC_KEY(TJ1d) },
++	{ "GPU 1 Digital Die Temperature (TJ1D)", SMC_KEY(TJ1D) },
++	{ "GPU 1 FB VR Proximity 3 Cooked Temperature (TJ3P)", SMC_KEY(TJ3P) },
++	{ "GPU 1 FB VR Proximity 3 Raw Temperature (TJ3p)", SMC_KEY(TJ3p) },
++	{ "GPU 1 GDDR5 Proximity 1 Cooked Temperature (TJ1P)", SMC_KEY(TJ1P) },
++	{ "GPU 1 GDDR5 Proximity 1 Raw Temperature (TJ1p)", SMC_KEY(TJ1p) },
++	{ "GPU 1 VR Proximity 2 Cooked Temperature (TJ2P)", SMC_KEY(TJ2P) },
++	{ "GPU 1 VR Proximity 2 Raw Temperature (TJ2p)", SMC_KEY(TJ2p) },
++	{ "GPU 1 VR Temperature (TJVP)", SMC_KEY(TJVP) },
 +	{ "HDD Bay 3 Temperature (TH2P)", SMC_KEY(TH2P) },
 +	{ "HDD Bay 4 Temperature (TH3P)", SMC_KEY(TH3P) },
 +	{ "HDD Proximity Temperature (TH0P)", SMC_KEY(TH0P) },
@@ -507,6 +539,7 @@ index 2e74dcd66..6610dc98f 100644
 +	{ "GFX B Total Power (PG1R)", SMC_KEY(PG1R) },
 +	{ "GPU (PG0C)", SMC_KEY(PG0C) },
 +	{ "GPU 0 Rail (PG0R)", SMC_KEY(PG0R) },
++	{ "GPU 2 Rail (PG2R)", SMC_KEY(PG2R) },
 +	{ "GPU A VDDCI Low Side Power (PG0S)", SMC_KEY(PG0S) },
 +	{ "GPU Aux Input-Side Power (PG1A)", SMC_KEY(PG1A) },
 +	{ "GPU Aux Load-Side Power (PG0A)", SMC_KEY(PG0A) },
@@ -757,7 +790,7 @@ index 2e74dcd66..6610dc98f 100644
  /*
   * Fan data is exposed by the SMC as multiple sensors.
   *
-@@ -871,6 +1472,57 @@ static int macsmc_hwmon_create_fan(struct device *dev, struct apple_smc *smc,
+@@ -871,6 +1501,57 @@ static int macsmc_hwmon_create_fan(struct device *dev, struct apple_smc *smc,
  	return 0;
  }
  
@@ -776,7 +809,7 @@ index 2e74dcd66..6610dc98f 100644
 +		char buf[17];
 +
 +		ret = apple_smc_read(smc, __SMC_KEY('F', num_char, 'I', 'D'), buf, 16);
-+		if (ret)
++		if (ret < 0)
 +			return ret;
 +
 +		buf[16] = '\0';
@@ -815,7 +848,7 @@ index 2e74dcd66..6610dc98f 100644
  static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
  					 struct device_node *hwmon_node)
  {
-@@ -907,7 +1559,7 @@ static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
+@@ -907,7 +1588,7 @@ static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
  
  	if (n_fan) {
  		hwmon->fan.fans = devm_kcalloc(hwmon->dev, n_fan,
@@ -824,7 +857,7 @@ index 2e74dcd66..6610dc98f 100644
  		if (!hwmon->fan.fans)
  			return -ENOMEM;
  
-@@ -990,6 +1642,101 @@ static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
+@@ -990,6 +1671,103 @@ static int macsmc_hwmon_populate_sensors(struct macsmc_hwmon *hwmon,
  	return 0;
  }
  
@@ -876,19 +909,21 @@ index 2e74dcd66..6610dc98f 100644
 +static int macsmc_hwmon_populate_sensors_acpi(struct macsmc_hwmon *hwmon)
 +{
 +	int ret, i;
++	u8 count;
 +
-+	ret = apple_smc_read_u8(hwmon->smc, SMC_KEY(FNum), &hwmon->fan.count);
-+	if (hwmon->fan.count && !ret) {
-+		hwmon->fan.fans = devm_kcalloc(hwmon->dev, hwmon->fan.count,
++	ret = apple_smc_read_u8(hwmon->smc, SMC_KEY(FNum), &count);
++	if (count && !ret) {
++		hwmon->fan.fans = devm_kcalloc(hwmon->dev, count,
 +				sizeof(struct macsmc_hwmon_fan), GFP_KERNEL);
 +		if (!hwmon->fan.fans)
 +			return -ENOMEM;
 +
++		hwmon->fan.count = count;
 +		hwmon->fan.has_old_manual = apple_smc_key_exists(hwmon->smc,
 +				__SMC_KEY('F', 'S', '!', ' '));
 +
 +		for (i = 0; i < hwmon->fan.count; i++) {
-+			macsmc_hwmon_create_fan_acpi(hwmon->smc, &hwmon->fan.fans[i], i);
++			ret = macsmc_hwmon_create_fan_acpi(hwmon->smc, &hwmon->fan.fans[i], i);
 +			if (ret)
 +				return ret;
 +		}
@@ -926,7 +961,7 @@ index 2e74dcd66..6610dc98f 100644
  /* Create NULL-terminated config arrays */
  static void macsmc_hwmon_populate_configs(u32 *configs, const struct macsmc_hwmon_sensors *sensors)
  {
-@@ -1090,9 +1837,9 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
+@@ -1090,9 +1868,9 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
  	/*
  	 * The MFD driver will try to probe us unconditionally. Some devices
  	 * with the SMC do not have hwmon capabilities. Only probe if we have
@@ -938,7 +973,7 @@ index 2e74dcd66..6610dc98f 100644
  		return -ENODEV;
  
  	hwmon = devm_kzalloc(&pdev->dev, sizeof(*hwmon),
-@@ -1102,8 +1849,12 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
+@@ -1102,8 +1880,12 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
  
  	hwmon->dev = &pdev->dev;
  	hwmon->smc = smc;
@@ -952,7 +987,7 @@ index 2e74dcd66..6610dc98f 100644
  	if (ret) {
  		dev_err(hwmon->dev, "Could not parse sensors\n");
  		return ret;
-@@ -1142,6 +1893,30 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
+@@ -1142,6 +1924,30 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
  	return 0;
  }
  
@@ -983,7 +1018,7 @@ index 2e74dcd66..6610dc98f 100644
  static const struct of_device_id macsmc_hwmon_of_table[] = {
  	{ .compatible = "apple,smc-hwmon" },
  	{}
-@@ -1150,6 +1925,7 @@ MODULE_DEVICE_TABLE(of, macsmc_hwmon_of_table);
+@@ -1150,6 +1956,7 @@ MODULE_DEVICE_TABLE(of, macsmc_hwmon_of_table);
  
  static struct platform_driver macsmc_hwmon_driver = {
  	.probe = macsmc_hwmon_probe,
@@ -991,7 +1026,7 @@ index 2e74dcd66..6610dc98f 100644
  	.driver = {
  		.name = "macsmc-hwmon",
  		.of_match_table = macsmc_hwmon_of_table,
-@@ -1160,3 +1936,4 @@ module_platform_driver(macsmc_hwmon_driver);
+@@ -1160,3 +1967,4 @@ module_platform_driver(macsmc_hwmon_driver);
  MODULE_DESCRIPTION("Apple Silicon SMC hwmon driver");
  MODULE_AUTHOR("James Calligeros <jcalligeros99@gmail.com>");
  MODULE_LICENSE("Dual MIT/GPL");

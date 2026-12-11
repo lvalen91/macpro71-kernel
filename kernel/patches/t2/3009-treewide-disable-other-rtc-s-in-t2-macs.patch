@@ -1,16 +1,44 @@
-From c311c7ebeb2ab4b03e39506e2ee10208771d5883 Mon Sep 17 00:00:00 2001
+From 25cebf9e6f8ad31b7d67bb72da14cda0bf779644 Mon Sep 17 00:00:00 2001
 From: Atharva Tiwari <atharvatiwarilinuxdev@gmail.com>
 Date: Sun, 4 Oct 2026 16:54:53 -0400
-Subject: [PATCH 09/14] treewide: disable other rtc's in t2 macs
+Subject: [PATCH 09/15] treewide: disable other rtc's in t2 macs
+
+The CMOS RTC and the ACPI TAD clock don't work correctly on
+T2 Macs. When macsmc-rtc is enabled, turn them off on these
+machines so macsmc-rtc is the only clock.
 
 Signed-off-by: Atharva Tiwari <atharvatiwarilinuxdev@gmail.com>
 ---
- drivers/acpi/acpi_tad.c | 4 ++++
- drivers/rtc/rtc-cmos.c  | 4 ++++
- 2 files changed, 8 insertions(+)
+ arch/x86/kernel/rtc.c   | 5 +++++
+ drivers/acpi/acpi_tad.c | 5 +++++
+ drivers/rtc/rtc-cmos.c  | 5 +++++
+ 3 files changed, 15 insertions(+)
 
+diff --git a/arch/x86/kernel/rtc.c b/arch/x86/kernel/rtc.c
+index 314b062a1..90f24e6ce 100644
+--- a/arch/x86/kernel/rtc.c
++++ b/arch/x86/kernel/rtc.c
+@@ -3,6 +3,7 @@
+  * RTC related functions
+  */
+ #include <linux/acpi.h>
++#include <linux/platform_data/x86/apple.h>
+ #include <linux/platform_device.h>
+ #include <linux/mc146818rtc.h>
+ #include <linux/export.h>
+@@ -101,6 +102,10 @@ EXPORT_SYMBOL(rtc_cmos_write);
+ 
+ int update_persistent_clock64(struct timespec64 now)
+ {
++	if (IS_ENABLED(CONFIG_MACSMC_ACPI) &&
++			IS_ENABLED(CONFIG_RTC_DRV_MACSMC) && has_apple_t2_chip)
++		return -ENODEV;
++
+ 	return x86_platform.set_wallclock(&now);
+ }
+ 
 diff --git a/drivers/acpi/acpi_tad.c b/drivers/acpi/acpi_tad.c
-index 45459a4ca..a137a39e5 100644
+index 45459a4ca..a13716451 100644
 --- a/drivers/acpi/acpi_tad.c
 +++ b/drivers/acpi/acpi_tad.c
 @@ -28,6 +28,7 @@
@@ -21,18 +49,19 @@ index 45459a4ca..a137a39e5 100644
  #include <linux/platform_device.h>
  #include <linux/pm_runtime.h>
  #include <linux/rtc.h>
-@@ -845,6 +846,9 @@ static int acpi_tad_probe(struct platform_device *pdev)
+@@ -845,6 +846,10 @@ static int acpi_tad_probe(struct platform_device *pdev)
  		return -ENODEV;
  	}
  
-+	if (IS_ENABLED(CONFIG_RTC_DRV_MACSMC) && has_apple_t2_chip)
++	if (IS_ENABLED(CONFIG_MACSMC_ACPI) &&
++			IS_ENABLED(CONFIG_RTC_DRV_MACSMC) && has_apple_t2_chip)
 +		caps &= ~ACPI_TAD_RT;
 +
  	if (!acpi_has_method(handle, "_PRW")) {
  		dev_info(dev, "Missing _PRW\n");
  		caps &= ~(ACPI_TAD_AC_WAKE | ACPI_TAD_DC_WAKE);
 diff --git a/drivers/rtc/rtc-cmos.c b/drivers/rtc/rtc-cmos.c
-index fa04ece15..bdb436e24 100644
+index fa04ece15..f930a36d0 100644
 --- a/drivers/rtc/rtc-cmos.c
 +++ b/drivers/rtc/rtc-cmos.c
 @@ -33,6 +33,7 @@
@@ -43,11 +72,12 @@ index fa04ece15..bdb436e24 100644
  #include <linux/platform_device.h>
  #include <linux/log2.h>
  #include <linux/pm.h>
-@@ -944,6 +945,9 @@ cmos_do_probe(struct device *dev, struct resource *ports, int rtc_irq)
+@@ -944,6 +945,10 @@ cmos_do_probe(struct device *dev, struct resource *ports, int rtc_irq)
  		.priv = &cmos_rtc,
  	};
  
-+	if (IS_ENABLED(CONFIG_RTC_DRV_MACSMC) && has_apple_t2_chip)
++	if (IS_ENABLED(CONFIG_MACSMC_ACPI) &&
++			IS_ENABLED(CONFIG_RTC_DRV_MACSMC) && has_apple_t2_chip)
 +		return -ENODEV;
 +
  	/* there can be only one ... */

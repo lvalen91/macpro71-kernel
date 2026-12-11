@@ -13,13 +13,13 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
 ## Kernel
 
 - Base: kernel.org 7.3.8
-- Patches: [t2linux/linux-t2-patches](https://github.com/t2linux/linux-t2-patches) @ `dd9b845` (`kernel/patches/t2/`, in `series` order), including 9003 (MacPro7,1 Bluetooth). macpro4: 5002 and 9005 dropped (in 7.3.8 stable), 2008 from upstream `210dd28` (context rebase)
+- Patches: [t2linux/linux-t2-patches](https://github.com/t2linux/linux-t2-patches) @ `210dd28` since macpro12 (`kernel/patches/t2/`, in `series` order), including 9003 (MacPro7,1 Bluetooth). Our 4004 keeps the whitespace fix (#34). macpro12 takes the reworked SMC series 3001-3014 (incl. MacPro7,1 second-GPU keys, t2 PR #88), 3015 (applesmc removed), APFS 0.3.22-9, 9006 BCM4355/BCM4364 ND-offload-only, and 7002/7004 (MacBook GPU subsystem IDs only, inert here). macpro1-11 used `dd9b845`
 - Local patches (`kernel/patches/local/`):
   - `0101` ACPI EC: 10 ms transaction timeout on MacPro7,1 (DMI quirk, skipped if `acpi.ec_delay` is set). Verified
-  - `0102` hwmon macsmc: return fan write errors (they were turned into success); fan control on by default on x86
+  - `0102` hwmon macsmc: fan control on by default on x86 (the write-error half is upstream in t2 3013 since macpro12)
   - `0103` PCI: Titan Ridge NHI/xHCI not wake-capable on MacPro7,1. Reverted by `0122` in macpro11 (no S5 effect; broke TB hotplug)
   - `0104` (opt-in skip of the legacy EC) dropped in macpro3: the DSDT needs the EC region (see `docs/research.md`)
-  - `0105` x86/rtc: NTP sync writes `macsmc-rtc`, not CMOS, on T2 Macs (backport of the `rtc.c` hunk of t2 `8bd72a8`; T2-Debian-and-Ubuntu-Kernel#237)
+  - `0105` x86/rtc: NTP sync writes `macsmc-rtc`, not CMOS, on T2 Macs (backport of the `rtc.c` hunk of t2 `8bd72a8`; T2-Debian-and-Ubuntu-Kernel#237). Dropped in macpro12: upstream in t2 3009
   - `0106` rtc-macsmc: latch `CLKL` again instead of returning `-EAGAIN` (T2-Debian-and-Ubuntu-Kernel#238)
   - `0107` xhci-pci: Titan Ridge xHCI (`15ec`) stays out of runtime PM on MacPro7,1. A D3cold resume sends LTR/PME with requester ID 0000, logged as ACSViol + UnsupReq on the `15ea` port. Replaces `90-titan-ridge-xhci-runtime-on.rules`
   - `0108` (no EC burst mode) dropped in macpro10: did not stop the early EC timeouts; 0113 tests the real cause with burst mode back on
@@ -44,7 +44,7 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
     - `0128` usb core: peer ports by port number when the `_PLD` location is shared (`usbcore.ambiguous_location_by_portnum`)
     - `0129` lpc_ich: drop Lewisburg (TCO is behind the SMBus function)
     - `0130` sd: log the sense data and task that start the spin-up loop
-    - `0131`-`0133` apfs: select CRC32; ERR_PTR dereference in `apfs_read_spaceman()`; free partial ip bitmaps
+    - `0131`-`0133` apfs: select CRC32; ERR_PTR dereference in `apfs_read_spaceman()`; free partial ip bitmaps. `0132`-`0133` dropped in macpro12: in APFS 0.3.22-9
     - `0134` atlantic: GSO fields on hardware LRO skbs (`suspect GRO` message)
     - `0135` audit: private ratelimit for the kauditd printk fallback
     - `0136` thermal netlink: family available in all network namespaces (irqbalance `PrivateNetwork=yes`)
@@ -52,7 +52,7 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
     - `0139` amdgpu: VBIOS image from every ACPI VFCT table
     - `0140` amdgpu: resync PRT state in GMC v6/v7/v8 GART enable
 - Config (`kernel/config`), from the Fedora t2linux 7.3.3-310 config:
-  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro11`
+  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro12`
   - `X86_NATIVE_CPU=y`, `NR_CPUS=64`, Intel CPU support only
   - Off: `SENSORS_APPLESMC`, `MACSMC_WDT`, Xen, Hyper-V, TDX (guest and host), VMware/VirtualBox guests, AMD-CPU drivers, laptop-vendor platform drivers, `SND_SOC`
   - Built in: `XFS_FS`, `AQTION` (AQC107), `NETCONSOLE`
@@ -61,12 +61,12 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
   - Modules (macpro11): `APFS_FS` (read-only unless `readwrite`), `SPI_INTEL_PCI` (with `0125`), `ACPI_EC_DEBUGFS`
   - S3 debug options: see `docs/s3-debug.md`
   - Debug (macpro9+): `DEBUG_ATOMIC_SLEEP`, `DETECT_HUNG_TASK`, `WQ_WATCHDOG`, `PRINTK_CALLER`, `LOG_BUF_SHIFT=21`, IOMMU/BT/IRQ debugfs, `BRCMDBG`, `NVME_VERBOSE_ERRORS`
-- Output: `kernel-7.3.8_macpro11-N.fc45.x86_64.rpm`
-- Status: macpro11 (0120-0140) is the default and only installed kernel (2026-12-10). First boot: `tools/hwtest.sh boot` all pass; per-fix tests in progress. Checks: `tools/bootcheck.sh`, `tools/hwtest.sh boot`. Results and USB-C port map in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming)
+- Output: `kernel-7.3.8_macpro12-N.fc45.x86_64.rpm`
+- Status: macpro11 (0120-0140) is the default and only installed kernel (2026-12-10). First boot: `tools/hwtest.sh boot` all pass; per-fix tests in progress. macpro12 (t2 `210dd28` rebase, no new local patches) built 2026-12-11 (`kernel-7.3.8_macpro12-1.fc45.x86_64.rpm`, 0 compiler warnings, config = macpro11 apart from `LOCALVERSION`), not installed. Boot tests: `tools/bootcheck.sh`, `tools/hwtest.sh boot`, plus RTC (`CLKL`, `hwclock`), hwmon labels/values vs macpro11, fan writes, `plimit` Checks: `tools/bootcheck.sh`, `tools/hwtest.sh boot`. Results and USB-C port map in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming)
 
 ```
 ./kernel/build.sh
-sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro11-*.rpm
+sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro12-*.rpm
 ```
 
 Check before rebooting: the kernel has `iommu=nopt` built in (`grep CONFIG_CMDLINE= /boot/config-*`) or the loader entry has it, the entry has no `iommu=pt`, and the initramfs contains what the root needs. The build uses `-march=native`: build on the machine that runs it.

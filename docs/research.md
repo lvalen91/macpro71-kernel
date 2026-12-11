@@ -160,11 +160,32 @@ Remaining warnings: EC `AE_TIME`, brcmfmac P2P device (`-52`), `amdgpu: Failed t
 
 macpro6 is now the default; macpro5 and macpro4 stay installed as fallbacks.
 
+## macpro12: t2 patches dd9b845 -> 210dd28 (2026-12-11)
+
+Built, not booted. Config = macpro11 apart from `LOCALVERSION`; 0 compiler warnings.
+
+| Upstream change | Effect here | Action |
+|---|---|---|
+| SMC series 3001-3014 reworked (60a3b5e ... 210dd28): backend cleanup, `plimit` attr, RTC write errors, `CLKL` probe sentinel (was an uninitialised u64), hwmon conversions widened to s64 | macsmc-acpi/hwmon/rtc in use; IRQ + MMIO were already in dd9b845 | taken; verify on boot |
+| 3013 second-GPU keys `TJxx`, `PG2R` (t2 PR #88, dual Vega II MacPro7,1) | 22 "GPU 1" labels in `macsmc-hwmon.ko`; present only if this SMC has the keys (W6900X + 580X) | taken; check labels |
+| 3013 fan write returns the SMC result | first half of 0102 | 0102 cut to `fan_control` default on x86 |
+| 3009 `update_persistent_clock64()` -ENODEV on T2 | was our 0105 backport | 0105 dropped |
+| 3015 applesmc removed | `SENSORS_APPLESMC` already off | taken |
+| APFS 0.3.22-9 (linux-apfs-rw e9bd164) | contains 0132 and 0133 verbatim | dropped; 0131 kept |
+| 9006 ND offload off on BCM4355/BCM4364 (ARP offload no longer forced off) | Wi-Fi unused (wired) | taken |
+| 7002 Navi14 power limit, 7004 MacBookPro16,1 UCLK | inert: navi10_ppt only / device 0x7340 only; W6900X is Navi 21 (`106b:021f`), 580X smu7 | taken (alignment) |
+| 4004 | upstream still has the space-before-tab lines | ours kept (#34) |
+| gmux v2 + revert, 9005/5002 deletions, 7001 authorship | none | - |
+
+Upstream note (INFERRED from source, not reachable on the Mac Pro): the x86 backend's write returns `size` on success, the mfd API returns 0; `macsmc-power` `set_charge_behaviour()` treats any non-zero as an error.
+
+Boot tests: `tools/bootcheck.sh`, `tools/hwtest.sh boot`; `macsmc-rtc` "using CLKL key" and `hwclock --show` x20; hwmon labels/values vs the macpro11 baseline; fan writes (in range, out of range = -EINVAL, 0 = release); `APP0001:00/plimit`; no "Notification lost".
+
 ## Fans
 
 - Map: F0 rear blower (RAM, PSU, flash); F1 W6900X; F2 580X; F3 CPU.
 - F1-F3 (front) always share one target. F0 is separate.
-- `macsmc_hwmon` writes need `fan_control=Y`. A write in `[fanN_min, fanN_max]` sets manual; `0` releases to the SMC. Success is reported even if the SMC write fails: verify by read-back, which is stale for about 0.2 s.
+- `macsmc_hwmon` writes need `fan_control=Y` (default on x86 with 0102). A write in `[fanN_min, fanN_max]` sets manual; `0` releases to the SMC. t2 dd9b845 reported success even if the SMC write failed (fixed by 0102 in macpro2-11, upstream in t2 3013 since macpro12). Read-back is stale for about 0.2 s.
 - Apple's firmware raised no fan up to 73 C in a macOS load test, so the curves in `macpro-thermald.conf` are our own.
 - Raw SMC keys are readable through `/dev/smc`.
 
