@@ -1,0 +1,21 @@
+# Diagnostic for issue #73 (avahi host name conflict at boot), not a fix.
+# Captures mDNS on all interfaces from before avahi-daemon starts until 3 min later.
+# Output: /var/log/mdns-capture/<boot id>.pcap; captures older than 30 days are deleted.
+# Remove when #73 is resolved.
+[Unit]
+Description=mDNS capture during boot (issue #73)
+DefaultDependencies=no
+After=local-fs.target
+Before=avahi-daemon.service NetworkManager.service
+
+[Service]
+Type=simple
+LogsDirectory=mdns-capture
+ExecStartPre=/usr/bin/find /var/log/mdns-capture -name '*.pcap' -mtime +30 -delete
+ExecStart=/bin/sh -c 'exec /usr/bin/timeout 180 /usr/sbin/tcpdump -i any -n -s0 -U -Z root -w /var/log/mdns-capture/$(cat /proc/sys/kernel/random/boot_id).pcap "udp port 5353"'
+# avahi must not start before the capture is open: wait for the file.
+ExecStartPost=/bin/sh -c 'for i in $(seq 50); do [ -e /var/log/mdns-capture/$(cat /proc/sys/kernel/random/boot_id).pcap ] && exit 0; sleep 0.1; done; exit 1'
+SuccessExitStatus=124
+
+[Install]
+WantedBy=avahi-daemon.service
