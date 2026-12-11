@@ -8,8 +8,17 @@ B=${1:-0}
 HERE=$(cd "$(dirname "$0")" && pwd)
 KNOWN=$HERE/known-messages.txt
 
+# Kernel: priority <= 4, plus checker headers some code prints at debug
+# priority with the stack at warning (lockdep "BUG: MAX_LOCKDEP_ENTRIES too low!"),
+# so a report is never seen without its header.
+KDBG='^(BUG:|turning off the locking correctness validator)'
+kmsgs() {
+	journalctl -k -b "$B" --no-pager -o json --output-fields=PRIORITY,MESSAGE |
+		jq -r --arg re "$KDBG" '(.MESSAGE | if type == "array" then implode else . end) as $m
+			| select((.PRIORITY | tonumber) <= 4 or ($m | test($re))) | $m'
+}
 msgs() {
-	journalctl -k -b "$B" -p 4 --no-pager -o cat
+	kmsgs
 	journalctl -b "$B" -p 3 --no-pager -o cat \
 		_TRANSPORT=syslog + _TRANSPORT=journal + _TRANSPORT=stdout
 }
@@ -80,7 +89,7 @@ for k in $(printf '%s\n' "${!count[@]}" | sort -n); do printf '  #%s: %s\n' "$k"
 echo "== health"
 printf '  failed units: %s\n' "$(systemctl --failed --no-legend 2>/dev/null | wc -l)"
 printf '  AER errors: %s\n' "$(journalctl -k -b "$B" -o cat --no-pager | grep -cE 'AER: (Corrected|Uncorrect|Multiple)|PCIe Bus Error')"
-printf '  WARNING/Oops/BUG: %s\n' "$(journalctl -k -b "$B" -o cat --no-pager | grep -cE '^(WARNING:|Oops|BUG:)|kernel BUG')"
+printf '  WARNING/Oops/BUG: %s\n' "$(kmsgs | grep -cE '^(WARNING:|Oops|BUG:)|kernel BUG')"
 printf '  hung task / wq stall: %s\n' "$(journalctl -k -b "$B" -o cat --no-pager | grep -cE 'blocked for more than|workqueue lockup|BUG: workqueue')"
 journalctl -k -b "$B" -o cat --no-pager | grep -E 'EC noirq polling guard|Bluetooth: hci0: BCM.*build|Apple: power via ACPI|BCM: Using EFI device address' | sed 's/^/  /'
 [ "$B" = 0 ] && systemd-analyze 2>/dev/null | head -1 | sed 's/^/  /'

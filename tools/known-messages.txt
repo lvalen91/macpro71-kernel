@@ -32,3 +32,7 @@
 41	^\*+ \| .*IOMMU DebugFS SUPPORT HAS BEEN ENABLED IN THIS KERNEL
 42	brcmfmac: brcmf_(fw_alloc_request: using brcm/brcmfmac|c_process_txcap_blob: TxCap blob found, loading|c_preinit_dcmds: Firmware: BCM)
 57	amdgpu [0-9a-f:.]+: Disabling VM faults because of PRT request!
+76	^\*+ \| .*This system shows unhashed kernel memory addresses
+77	^ACPI Debug:  "Writing plugin-type to Registry!"$
+78	^workqueue: (drm_fb_helper_damage_work|gc_worker \[nf_conntrack\]|rht_deferred_worker) hogged CPU for >10000us [0-9]+ times, consider switching to WQ_UNBOUND$
+79	^BUG: MAX_LOCKDEP_ENTRIES too low! \| turning off the locking correctness validator\.
