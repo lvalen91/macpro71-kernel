@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:30:00 -0900
+Subject: [PATCH] DEBUG BUILD ONLY: Bluetooth: hci_bcm: restore the warnings
+ 0116 drops on Apple
+
+Not for the default kernel. 0116 skips the GPIO checks on Apple machines
+(power and wake are ACPI methods) and with them the warnings
+"Unexpected ACPI gpio_int_idx", "Unexpected number of ACPI GPIOs" and
+"No reset resource, using default baud rate". Print them again; the
+behaviour of 0116 is unchanged.
+
+---
+--- a/drivers/bluetooth/hci_bcm.c
++++ b/drivers/bluetooth/hci_bcm.c
+@@ -1322,8 +1322,14 @@
+ 	 * ACPI methods (BTPU/BTPD/BTLP), looked up by
+ 	 * bcm_apple_get_resources(), which reports what it finds.
+ 	 */
+-	if (x86_apple_machine && !dev->irq && !dev->gpio_count)
++	if (x86_apple_machine && !dev->irq && !dev->gpio_count) {
++		/* debug build: report what 0116 stops warning about */
++		dev_warn(dev->dev, "Unexpected ACPI gpio_int_idx: %d\n",
++			 dev->gpio_int_idx);
++		dev_warn(dev->dev, "Unexpected number of ACPI GPIOs: %d\n",
++			 dev->gpio_count);
+ 		return 0;
++	}
+ 
+ 	if (dev->irq)
+ 		gpio_mapping = acpi_bcm_int_last_gpios;
+@@ -1672,10 +1678,9 @@
+ 		return err;
+ 
+ 	if (!bcmdev->shutdown) {
+-		/* Apple machines switch power with ACPI methods, not a GPIO */
+-		if (bcmdev->set_shutdown == bcm_gpio_set_shutdown)
+-			dev_warn(&serdev->dev,
+-				 "No reset resource, using default baud rate\n");
++		/* debug build: warn on Apple too (power is via ACPI methods) */
++		dev_warn(&serdev->dev,
++			 "No reset resource, using default baud rate\n");
+ 		bcmdev->oper_speed = bcmdev->init_speed;
+ 	}
+ 

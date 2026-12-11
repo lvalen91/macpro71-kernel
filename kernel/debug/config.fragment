@@ -1,0 +1,33 @@
+# Debug build (-macpro12dbg): merged over kernel/config by build.sh DEBUG=1.
+# Adds checkers that report bugs as warnings, and always-on debug output for
+# PCI and the driver core. Cmdline for the matching loader entry: debug/README.
+CONFIG_LOCALVERSION="-macpro12dbg"
+CONFIG_LOG_BUF_SHIFT=25
+# printk: debug messages from PCI and driver core (probe, bind, deferral)
+CONFIG_PCI_DEBUG=y
+CONFIG_DEBUG_DRIVER=y
+CONFIG_DEBUG_DEVRES=y
+# locking: lockdep, RCU usage, atomic sleep
+CONFIG_PROVE_LOCKING=y
+CONFIG_DEBUG_ATOMIC_SLEEP=y
+CONFIG_DEBUG_IRQFLAGS=y
+CONFIG_DEBUG_PREEMPT=y
+# DMA API misuse (IOMMU, ANS2, atlantic, amdgpu)
+CONFIG_DMA_API_DEBUG=y
+# object lifetime
+CONFIG_DEBUG_OBJECTS=y
+CONFIG_DEBUG_OBJECTS_FREE=y
+CONFIG_DEBUG_OBJECTS_TIMERS=y
+CONFIG_DEBUG_OBJECTS_WORK=y
+CONFIG_DEBUG_OBJECTS_RCU_HEAD=y
+CONFIG_DEBUG_OBJECTS_PERCPU_COUNTER=y
+CONFIG_DEBUG_KMEMLEAK=y
+CONFIG_DEBUG_KMEMLEAK_MEM_POOL_SIZE=65536
+CONFIG_DEBUG_VM=y
+CONFIG_DEBUG_SG=y
+CONFIG_DEBUG_NOTIFIERS=y
+CONFIG_DEBUG_MISC=y
+CONFIG_DEBUG_STACK_USAGE=y
+# kernel-mode FPU use (amdgpu DC, 0117)
+CONFIG_X86_DEBUG_FPU=y
+CONFIG_WQ_CPU_INTENSIVE_REPORT=y
