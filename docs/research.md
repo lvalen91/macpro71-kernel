@@ -89,7 +89,7 @@ macpro3 is now the default and only installed kernel; macpro2 removed.
 | Issue | Cause | Fix | Status |
 |---|---|---|---|
 | Device plugged into a Thunderbolt port not detected | 0103 `device_set_wakeup_capable(false)` on `15ec` also disables runtime PME (`pci_dev_run_wake` needs `device_can_wakeup`). Controller in D3 with PME pending, never resumed | `fixes/system/90-titan-ridge-xhci-runtime-on.rules`. Proper fix: drop 0103, keep wake capable, set `power/wakeup=disabled` from a udev rule on `bind`; retest power-on after shutdown | Writing `power/control=on` enumerated the hub at once. Rule verified via `udevadm trigger`; boot unverified |
-| Userspace 86 s with a USB-C hub attached | Card reader LUN stuck in `sd` spin-up; `lvm2-monitor` (scans all block devices) waited 74 s until the hub was unplugged | `fixes/system/lvm-global-filter.conf` | `pvs` skips `sd*`; `vgchange --monitor y` 0.05 s. Boot unverified |
+| Userspace 86 s with a USB-C hub attached | Card reader LUN stuck in `sd` spin-up; `lvm2-monitor` (scans all block devices) waited 74 s until the hub was unplugged | `fixes/system/lvm-global-filter.conf` | `pvs` skips `sd*`; `vgchange --monitor y` 0.05 s. Boot unverified. Replaced 2026-12-10 by an empty LVM devices file (issues.md #26) |
 
 ## 7.3.8-macpro4 first boot (2026-12-09). Pass
 

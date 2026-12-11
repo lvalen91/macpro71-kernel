@@ -82,7 +82,7 @@ Check before rebooting: the kernel has `iommu=nopt` built in (`grep CONFIG_CMDLI
 | `fixes/system/04-iscsi` | `/etc/NetworkManager/dispatcher.d/` override: `try-reload-or-restart` instead of `reload`, so an inactive `iscsi.service` no longer holds `remote-fs.target` until network-online (issue #27) |
 | `fixes/system/modprobe.d/` | Fedora's autoload blacklists (`rds`, `l2tp_*`, `batman-adv`, `floppy`). They come with `kernel-modules-extra`, which this kernel's RPM does not replace |
 | `fixes/system/console-loglevel.service` | `dmesg -n 7` after plymouth, so netconsole gets more than `KERN_EMERG` |
-| `fixes/system/lvm-global-filter.conf` | `lvm.conf` `devices/global_filter`: scan only `nvme0n1`, so an unresponsive USB disk cannot stall `lvm2-monitor` at boot |
+| `/etc/lvm/devices/system.devices` (not in repo) | Empty LVM devices file (root, 0600, `restorecon`): LVM opens no block device, so an unresponsive USB disk cannot stall `lvm2-monitor` at boot. Replaces the old `global_filter` (issue #26). LVM may rewrite it; never copy it back. A future PV needs `lvmdevices --adddev` |
 | `fixes/bluetooth/` | Hex to `.hcd` converter for Apple's BCM4364B3 firmware (untested) |
 
 7.3.3-era workarounds (`applesmc`/`apfs` blacklists, Titan Ridge udev rule, watchdog drop-in, `netconsole-late.service`, Bluetooth livepatch) are retired: the `macpro2` config and patches replace them. They are in git history before commit c3e7659. After removing files that the initramfs copies (`/etc/modprobe.d`, `/etc/udev/rules.d`, `/etc/systemd/system.conf.d`), run `sudo dracut -f`, or the initramfs keeps applying them.
