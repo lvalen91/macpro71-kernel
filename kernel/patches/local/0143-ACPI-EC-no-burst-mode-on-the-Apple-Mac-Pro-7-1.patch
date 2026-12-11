@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0000
+Subject: [PATCH] ACPI: EC: no burst mode on the Apple Mac Pro 7,1
+
+While interrupts are blocked (busy_polling) the EC address space
+handler requests burst mode before each access. The Mac Pro 7,1 EC
+(emulated by the T2) acks BURST_ENABLE with 0x90 but never sets the
+BURST status flag, so burst mode is not entered, BURST_DISABLE is
+never sent (acpi_ec_burst_disable() checks the flag) and each request
+is one extra transaction: 16 of 44 EC transactions in a macpro12dbg
+boot, about 2 ms each.
+
+Add acpi.ec_no_burst (0: request burst mode, as upstream; 1: never;
+-1: platform default) and set it on the Mac Pro 7,1. macpro9 ran
+without burst mode (0108) together with the noirq guard (0113): 0
+AE_TIME. Applies on top of 0113.
+
+Signed-off-by: lvalen91 <lvalen91@users.noreply.github.com>
+---
+--- a/drivers/acpi/ec.c
++++ b/drivers/acpi/ec.c
+@@ -140,6 +140,10 @@
+ module_param(ec_noirq_guard, int, 0444);
+ MODULE_PARM_DESC(ec_noirq_guard, "Guard time(us) between EC accesses while interrupts are blocked (0: none, -1: platform default)");
+ 
++static int ec_no_burst __read_mostly = -1;
++module_param(ec_no_burst, int, 0644);
++MODULE_PARM_DESC(ec_no_burst, "Do not request EC burst mode (0: request it, as upstream; 1: never; -1: platform default)");
++
+ static bool ec_obf_drain __read_mostly = true;
+ module_param(ec_obf_drain, bool, 0644);
+ MODULE_PARM_DESC(ec_obf_drain, "Discard a stale EC output byte before writing a command (0: upstream behaviour)");
+@@ -1394,7 +1398,7 @@
+ 		}
+ 	}
+ 
+-	if (ec->busy_polling || bits > 8)
++	if (ec_no_burst <= 0 && (ec->busy_polling || bits > 8))
+ 		acpi_ec_burst_enable(ec);
+ 
+ 	for (i = 0; i < bytes; ++i, ++address, ++value) {
+@@ -1405,7 +1409,7 @@
+ 			break;
+ 	}
+ 
+-	if (ec->busy_polling || bits > 8)
++	if (ec_no_burst <= 0 && (ec->busy_polling || bits > 8))
+ 		acpi_ec_burst_disable(ec);
+ 
+ 	if (ec->global_lock)
+@@ -2003,6 +2007,13 @@
+ 		pr_info("Detected Mac Pro 7,1, EC noirq polling guard %d us\n",
+ 			ec_noirq_guard);
+ 	}
++	/*
++	 * The EC acks BURST_ENABLE with 0x90 but never sets the BURST
++	 * status flag, so burst mode is never entered and each request is
++	 * an extra transaction per space-handler access.
++	 */
++	if (ec_no_burst < 0)
++		ec_no_burst = 1;
+ 	return 0;
+ }
+ 
+-- 
+2.47.0

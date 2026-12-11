@@ -1,6 +1,6 @@
-# Debug build (-macpro12dbg)
+# Debug build (-macpro13dbg)
 
-`DEBUG=1 ./build.sh [workdir]` builds `kernel-7.3.8_macpro12dbg`: the normal patch series and config, plus
+`DEBUG=1 ./build.sh [workdir]` builds `kernel-7.3.8_macpro13dbg`: the normal patch series and config, plus
 
 - `config.fragment`: lockdep, DMA API debug, debug objects, kmemleak, DEBUG_VM/SG/NOTIFIERS/MISC, X86_DEBUG_FPU, always-on `pr_debug` for PCI and the driver core, 32 MiB log buffer. Slower than the default kernel; for test boots, not daily use.
 - `patches/9901`: prints the three hci_bcm warnings that 0116 drops on Apple (expected; see issues.md #21-24).

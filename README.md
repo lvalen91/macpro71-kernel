@@ -51,8 +51,12 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
     - `0137`-`0138` DCE calcs: no sclk voltage proxy on Polaris (580X at 4K60); `amdgpu.dcdebugmask=0x400000` restores it
     - `0139` amdgpu: VBIOS image from every ACPI VFCT table
     - `0140` amdgpu: resync PRT state in GMC v6/v7/v8 GART enable
+  - macpro13 (`0141`-`0143`, duplicate work removed):
+    - `0141` amdgpu DC: return early when the idle optimization state is unchanged (DCE logged and re-read clocks every 0.2-1 s; #80)
+    - `0142` hwmon macsmc: query each ACPI sensor key once (about 1240 -> 560 SMC transactions at probe; #81)
+    - `0143` ACPI EC: no burst mode on the Mac Pro 7,1 (EC acks it but never enters it; `acpi.ec_no_burst`; #82)
 - Config (`kernel/config`), from the Fedora t2linux 7.3.3-310 config:
-  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro12`
+  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro13`
   - `X86_NATIVE_CPU=y`, `NR_CPUS=64`, Intel CPU support only
   - Off: `SENSORS_APPLESMC`, `MACSMC_WDT`, Xen, Hyper-V, TDX (guest and host), VMware/VirtualBox guests, AMD-CPU drivers, laptop-vendor platform drivers, `SND_SOC`
   - Built in: `XFS_FS`, `AQTION` (AQC107), `NETCONSOLE`
@@ -61,13 +65,13 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
   - Modules (macpro11): `APFS_FS` (read-only unless `readwrite`), `SPI_INTEL_PCI` (with `0125`), `ACPI_EC_DEBUGFS`
   - S3 debug options: see `docs/s3-debug.md`
   - Debug (macpro9+): `DEBUG_ATOMIC_SLEEP`, `DETECT_HUNG_TASK`, `WQ_WATCHDOG`, `PRINTK_CALLER`, `LOG_BUF_SHIFT=21`, IOMMU/BT/IRQ debugfs, `BRCMDBG`, `NVME_VERBOSE_ERRORS`
-- Debug build: `DEBUG=1 ./kernel/build.sh` gives `-macpro12dbg` (lockdep, DMA API debug, debug objects, kmemleak, PCI/driver-core debug output; 9901 restores the hci_bcm warnings 0116 drops). For test boots only; loader entry options in `kernel/debug/README.md`
-- Output: `kernel-7.3.8_macpro12-N.fc45.x86_64.rpm`
-- Status: macpro11 (0120-0140) was the default kernel from 2026-12-10 and stays installed as the backup. First boot: `tools/hwtest.sh boot` all pass; per-fix tests in progress. macpro12 (t2 `210dd28` rebase, no new local patches) built 2026-12-11 (`kernel-7.3.8_macpro12-1.fc45.x86_64.rpm`, 0 compiler warnings, config = macpro11 apart from `LOCALVERSION`), installed 2026-12-11 and set as the default kernel the same day. The #55 A one-shot entry (macpro11 + `amdgpu.dcdebugmask=0x400000`) was booted and then removed. macpro12 boot 1 (2026-12-11): `tools/bootcheck.sh` NEW 0, `tools/hwtest.sh boot` all pass; RTC uses `CLKL`, `hwclock` x20 OK; hwmon has all macpro11 labels plus 18 `GPU 1` (`TJxx`) and `PG2R`; fan writes in range accepted, above max -EINVAL, 0 releases to the SMC; `plimit` present; no "Notification lost"; boot time same as macpro11. Checks: `tools/bootcheck.sh`, `tools/hwtest.sh boot`. Results and USB-C port map in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming)
+- Debug build: `DEBUG=1 ./kernel/build.sh` gives `-macpro13dbg` (lockdep, DMA API debug, debug objects, kmemleak, PCI/driver-core debug output; 9901 restores the hci_bcm warnings 0116 drops). For test boots only; loader entry options in `kernel/debug/README.md`
+- Output: `kernel-7.3.8_macpro13-N.fc45.x86_64.rpm`
+- Status: macpro11 (0120-0140) was the default kernel from 2026-12-10 and stays installed as the backup. First boot: `tools/hwtest.sh boot` all pass; per-fix tests in progress. macpro12 (t2 `210dd28` rebase, no new local patches) built 2026-12-11 (`kernel-7.3.8_macpro12-1.fc45.x86_64.rpm`, 0 compiler warnings, config = macpro11 apart from `LOCALVERSION`), installed 2026-12-11 and set as the default kernel the same day. The #55 A one-shot entry (macpro11 + `amdgpu.dcdebugmask=0x400000`) was booted and then removed. macpro12 boot 1 (2026-12-11): `tools/bootcheck.sh` NEW 0, `tools/hwtest.sh boot` all pass; RTC uses `CLKL`, `hwclock` x20 OK; hwmon has all macpro11 labels plus 18 `GPU 1` (`TJxx`) and `PG2R`; fan writes in range accepted, above max -EINVAL, 0 releases to the SMC; `plimit` present; no "Notification lost"; boot time same as macpro11. Checks: `tools/bootcheck.sh`, `tools/hwtest.sh boot`. Results and USB-C port map in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming) macpro13 = macpro12 + `0141`-`0143` (duplicate work removed, #80-#82); not yet built.
 
 ```
 ./kernel/build.sh
-sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro12-*.rpm
+sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro13-*.rpm
 ```
 
 Check before rebooting: the kernel has `iommu=nopt` built in (`grep CONFIG_CMDLINE= /boot/config-*`) or the loader entry has it, the entry has no `iommu=pt`, and the initramfs contains what the root needs. The build uses `-march=native`: build on the machine that runs it.
@@ -84,6 +88,8 @@ Check before rebooting: the kernel has `iommu=nopt` built in (`grep CONFIG_CMDLI
 | `fixes/system/mdns-boot-capture.service` | Diagnostic for issue #73, not a fix: tcpdump of mDNS (all interfaces) from before avahi-daemon until 3 min after, to `/var/log/mdns-capture/<boot id>.pcap`. Needs `semanage fcontext -a -t netutils_tmp_t '/var/log/mdns-capture(/.*)?'` (tcpdump runs as `netutils_t`, which cannot write `var_log_t`). Enable with `systemctl enable` (WantedBy avahi-daemon) |
 | `fixes/system/modprobe.d/` | Fedora's autoload blacklists (`rds`, `l2tp_*`, `batman-adv`, `floppy`). They come with `kernel-modules-extra`, which this kernel's RPM does not replace |
 | `fixes/system/console-loglevel.service` | `dmesg -n 7` after plymouth, so netconsole gets more than `KERN_EMERG` |
+| `fixes/system/modprobe.d/00-macpro-nvdimm-no-load-keys.conf` | `install libnvdimm` without ndctl's `ndctl load-keys` (no NVDIMMs; it ran 48x per boot, #84). Install to `/etc/modprobe.d/` |
+| `fixes/system/fwupd/fwupd.conf` | `DisabledPlugins` for the MST/LSPCON/B&R/Kinetic DisplayPort plugins (they probed all 12 MPX DP AUX channels at start, #83). Install to `/etc/fwupd/` |
 | `/etc/lvm/devices/system.devices` (not in repo) | Empty LVM devices file (root, 0600, `restorecon`): LVM opens no block device, so an unresponsive USB disk cannot stall `lvm2-monitor` at boot. Replaces the old `global_filter` (issue #26). LVM may rewrite it; never copy it back. A future PV needs `lvmdevices --adddev` |
 | `fixes/bluetooth/` | Hex to `.hcd` converter for Apple's BCM4364B3 firmware (untested) |
 

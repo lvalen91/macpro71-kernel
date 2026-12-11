@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 lvalen91
 # Build the MacPro7,1 kernel RPM. Usage: [DEBUG=1] ./build.sh [workdir]
-# DEBUG=1: also apply debug/patches and merge debug/config.fragment (-macpro12dbg)
+# DEBUG=1: also apply debug/patches and merge debug/config.fragment (-macpro13dbg)
 # Needs: rpm-build bc flex bison dwarves elfutils-libelf-devel elfutils-devel
 #        openssl-devel ncurses-devel perl zstd ccache
 set -euo pipefail

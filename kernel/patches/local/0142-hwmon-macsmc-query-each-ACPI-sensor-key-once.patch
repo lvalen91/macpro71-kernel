@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0000
+Subject: [PATCH] hwmon: macsmc: query each ACPI sensor key once
+
+macsmc_hwmon_register_sensors_acpi() walks the sensor table twice
+with apple_smc_key_exists() (once to count, once to fill) and then
+reads the key info again in macsmc_hwmon_create_sensor_acpi(): three
+SMC transactions per present key, two per absent key. The tables hold
+558 keys for all T2 models; a MacPro7,1 SMC has 123 of them, so the
+probe issues about 1240 transactions, 870 of them failing with SMC
+status 0x84, and takes 284 ms.
+
+Fill the sensors in one pass: the key info read is the existence
+check. Keys whose read fails are skipped, as apple_smc_key_exists()
+treated any error as "absent" before. About 560 transactions. The
+x86 port backend cannot tell "no such key" from other errors, so a
+failed read is not an error here, as before.
+
+Same for the optional fan keys FnID (label) and FnMd (mode): read
+them once instead of an existence check followed by the read.
+
+Signed-off-by: lvalen91 <lvalen91@users.noreply.github.com>
+---
+--- a/drivers/hwmon/macsmc-hwmon.c
++++ b/drivers/hwmon/macsmc-hwmon.c
+@@ -1505,6 +1505,7 @@
+ 					struct macsmc_hwmon_fan *fan, int num)
+ {
+ 	const char num_char = num + '0';
++	char fid[17];
+ 	int ret;
+ 
+ 	ret = macsmc_hwmon_create_sensor_acpi(smc, &fan->now,
+@@ -1512,15 +1513,10 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (apple_smc_key_exists(smc, __SMC_KEY('F', num_char, 'I', 'D'))) {
+-		char buf[17];
+-
+-		ret = apple_smc_read(smc, __SMC_KEY('F', num_char, 'I', 'D'), buf, 16);
+-		if (ret < 0)
+-			return ret;
+-
+-		buf[16] = '\0';
+-		snprintf(fan->label, sizeof(fan->label), "%s", buf + 4);
++	/* FnID and FnMd are optional: a failed read means the key is absent */
++	if (apple_smc_read(smc, __SMC_KEY('F', num_char, 'I', 'D'), fid, 16) >= 0) {
++		fid[16] = '\0';
++		snprintf(fan->label, sizeof(fan->label), "%s", fid + 4);
+ 	} else
+ 		snprintf(fan->label, sizeof(fan->label), "Fan %d", num);
+ 
+@@ -1539,12 +1535,9 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (apple_smc_key_exists(smc, __SMC_KEY('F', num_char, 'M', 'd'))) {
+-		ret = macsmc_hwmon_create_sensor_acpi(smc, &fan->mode,
+-				__SMC_KEY('F', num_char, 'M', 'd'), NULL, 0);
+-		if (ret)
+-			return ret;
+-	}
++	if (macsmc_hwmon_create_sensor_acpi(smc, &fan->mode,
++			__SMC_KEY('F', num_char, 'M', 'd'), NULL, 0))
++		memset(&fan->mode, 0, sizeof(fan->mode));
+ 
+ 	fan->attrs = HWMON_F_INPUT | HWMON_F_LABEL | HWMON_F_MIN | HWMON_F_MAX | HWMON_F_TARGET;
+ 	fan->manual = false;
+@@ -1678,41 +1671,38 @@
+ 	size_t num_descs,
+ 	u32 attrs)
+ {
+-	size_t count = 0;
++	struct macsmc_hwmon_sensor *found;
+ 	size_t i;
+-	int ret;
+-
+-	for (i = 0; i < num_descs; i++) {
+-		if (apple_smc_key_exists(hwmon->smc, descs[i].key))
+-			count++;
+-	}
+ 
+-	if (!count)
+-		return 0;
+-
+-	sensors->sensors = devm_kcalloc(hwmon->dev, count,
+-					sizeof(*sensors->sensors),
+-					GFP_KERNEL);
+-	if (!sensors->sensors)
++	/*
++	 * One SMC query per table key: the key info read that fills the
++	 * sensor is also the existence check. Keys this SMC does not have
++	 * fail that read and are skipped.
++	 */
++	found = kcalloc(num_descs, sizeof(*found), GFP_KERNEL);
++	if (!found)
+ 		return -ENOMEM;
+ 
+ 	sensors->count = 0;
+-
+ 	for (i = 0; i < num_descs; i++) {
+-		if (!apple_smc_key_exists(hwmon->smc, descs[i].key))
++		if (macsmc_hwmon_create_sensor_acpi(hwmon->smc,
++						    &found[sensors->count],
++						    descs[i].key,
++						    descs[i].name,
++						    attrs))
+ 			continue;
+-
+-		ret = macsmc_hwmon_create_sensor_acpi(hwmon->smc,
+-						&sensors->sensors[sensors->count],
+-						descs[i].key,
+-						descs[i].name,
+-						attrs);
+-		if (ret)
+-			return ret;
+-
+ 		sensors->count++;
+ 	}
+ 
++	if (sensors->count)
++		sensors->sensors = devm_kmemdup(hwmon->dev, found,
++						sensors->count * sizeof(*found),
++						GFP_KERNEL);
++	kfree(found);
++
++	if (sensors->count && !sensors->sensors)
++		return -ENOMEM;
++
+ 	return 0;
+ }
+ 
+-- 
+2.47.0

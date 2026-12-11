@@ -1,7 +1,7 @@
-# Debug build (-macpro12dbg): merged over kernel/config by build.sh DEBUG=1.
+# Debug build (-macpro13dbg): merged over kernel/config by build.sh DEBUG=1.
 # Adds checkers that report bugs as warnings, and always-on debug output for
 # PCI and the driver core. Cmdline for the matching loader entry: debug/README.
-CONFIG_LOCALVERSION="-macpro12dbg"
+CONFIG_LOCALVERSION="-macpro13dbg"
 CONFIG_LOG_BUF_SHIFT=25
 # printk: debug messages from PCI and driver core (probe, bind, deferral)
 CONFIG_PCI_DEBUG=y
