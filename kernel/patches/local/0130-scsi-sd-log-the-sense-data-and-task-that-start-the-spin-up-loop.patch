@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:00:00 +0000
+Subject: [PATCH] scsi: sd: log the sense data and task that start the spin-up
+ loop
+
+sd_spinup_disk() sends START STOP UNIT and then polls TEST UNIT READY
+once a second for up to 100 s whenever the unit answers NOT READY with
+an ASC other than 3Ah (medium not present) and other than the few
+04h/xx codes that are excluded. For a removable LUN, sd_open() reaches
+it via sd_need_revalidate() -> disk_check_media_change() ->
+sd_revalidate_disk() with disk->open_mutex held, so every other opener
+of the disk (udev blkid, LVM label scan, udisks) blocks for the same
+time.
+
+Only "Spinning up disk..." is printed, so neither the sense
+key/ASC/ASCQ that made sd treat a USB card reader slot as a spinning
+disk nor the task that triggered the wait is visible.
+
+When the loop starts, print the calling task (comm and pid) and the
+sense header. When it gives up without the unit becoming ready, print
+the last sense header, but only if the last TEST UNIT READY returned a
+SCSI result (a negative errno leaves sshdr stale).
+
+Diagnostic only: no change to command flow or timing.
+
+---
+ drivers/scsi/sd.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/scsi/sd.c b/drivers/scsi/sd.c
+index 66664d0..ec36107 100644
+--- a/drivers/scsi/sd.c
++++ b/drivers/scsi/sd.c
+@@ -2590,6 +2590,17 @@ sd_spinup_disk(struct scsi_disk *sdkp)
+ 						0x11 : 1,
+ 				};
+ 
++				/*
++				 * Log why the spin-up loop starts and who waits
++				 * for it: from sd_open() the caller holds
++				 * disk->open_mutex for up to 100 s. Print before
++				 * START STOP UNIT overwrites sshdr and before the
++				 * KERN_CONT dots below.
++				 */
++				sd_printk(KERN_NOTICE, sdkp,
++					  "Not ready, spin-up wait in %s[%d]\n",
++					  current->comm, task_pid_nr(current));
++				sd_print_sense_hdr(sdkp, &sshdr);
+ 				sd_printk(KERN_NOTICE, sdkp, "Spinning up disk...");
+ 				scsi_execute_cmd(sdkp->device, start_cmd,
+ 						 REQ_OP_DRV_IN, NULL, 0,
+@@ -2629,10 +2640,14 @@ sd_spinup_disk(struct scsi_disk *sdkp)
+ 	} while (spintime && time_before_eq(jiffies, spintime_expire));
+ 
+ 	if (spintime) {
+-		if (scsi_status_is_good(the_result))
++		if (scsi_status_is_good(the_result)) {
+ 			printk(KERN_CONT "ready\n");
+-		else
++		} else {
+ 			printk(KERN_CONT "not responding...\n");
++			/* sshdr is stale if scsi_execute_cmd() failed early */
++			if (the_result > 0 && scsi_sense_valid(&sshdr))
++				sd_print_sense_hdr(sdkp, &sshdr);
++		}
+ 	}
+ }
+ 
+-- 
+2.56.1
+

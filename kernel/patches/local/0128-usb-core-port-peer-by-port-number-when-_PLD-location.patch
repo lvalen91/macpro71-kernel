@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:00:00 +0000
+Subject: [PATCH] usb: core: port: peer by port number when _PLD location is
+ ambiguous
+
+match_location() links a port to the first port of the peer hub whose
+firmware location (ACPI _PLD group token/position) is equal.  It assumes
+the location identifies one connector.  Some firmware breaks that: on the
+Mac Pro 7,1 every root port of each Titan Ridge (JHL7540) xHCI carries the
+same placeholder _PLD (group token 0, position 0), so all four ports of a
+controller report location 0x80000000.  The SuperSpeed port 1 peers with
+high-speed port 1, SuperSpeed port 2 then matches high-speed port 1 too,
+link_peers() returns -EBUSY, "usb: port power management may be
+unreliable" is printed and port power-off is blocked for every hub in the
+system.  Ports 2 of these controllers also stay unpeered, and so do the
+ports of any hub plugged into them (default peering of non-root hub ports
+needs a peered upstream port).
+
+Apple firmware does not describe pairing in _PLD; it exposes it through an
+Apple-only _DSM: on each controller HS0n and SSPn return the same
+"UsbCPortNumber" (the values differ per controller).  That agrees with the
+port-number rule the core already uses when no location data exists.
+
+Count the location matches in the peer hub.  If more than one port
+carries the location it cannot be used for pairing; fall back to the
+default rule and peer with the same-numbered port, if that port carries
+the location too.  A unique match behaves as before.  If no same-number
+candidate exists the old first-match behaviour is kept.
+
+usbcore.ambiguous_location_by_portnum=0 restores the old behaviour.  The
+parameter is meant for testing and can be dropped for upstream.
+
+---
+ drivers/usb/core/port.c | 45 ++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/usb/core/port.c b/drivers/usb/core/port.c
+index b4452b6..f7596a0 100644
+--- a/drivers/usb/core/port.c
++++ b/drivers/usb/core/port.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/kstrtox.h>
++#include <linux/moduleparam.h>
+ #include <linux/slab.h>
+ #include <linux/string_choices.h>
+ #include <linux/sysfs.h>
+@@ -19,6 +20,12 @@
+ 
+ static int usb_port_block_power_off;
+ 
++static bool usb_port_ambiguous_location_by_portnum = true;
++module_param_named(ambiguous_location_by_portnum,
++		   usb_port_ambiguous_location_by_portnum, bool, 0444);
++MODULE_PARM_DESC(ambiguous_location_by_portnum,
++		 "peer ports by port number when firmware location data is ambiguous (default: true)");
++
+ static const struct attribute_group *port_dev_group[];
+ 
+ static bool usb_port_allow_power_off(struct usb_device *hdev,
+@@ -622,9 +629,10 @@ static void unlink_peers(struct usb_port *left, struct usb_port *right)
+  */
+ static int match_location(struct usb_device *peer_hdev, void *p)
+ {
+-	int port1;
++	int port1, matches = 0;
+ 	struct usb_hcd *hcd, *peer_hcd;
+ 	struct usb_port *port_dev = p, *peer;
++	struct usb_port *first = NULL, *same_num = NULL;
+ 	struct usb_hub *peer_hub = usb_hub_to_struct_hub(peer_hdev);
+ 	struct usb_device *hdev = to_usb_device(port_dev->dev.parent->parent);
+ 
+@@ -639,14 +647,41 @@ static int match_location(struct usb_device *peer_hdev, void *p)
+ 
+ 	for (port1 = 1; port1 <= peer_hdev->maxchild; port1++) {
+ 		peer = peer_hub->ports[port1 - 1];
+-		if (peer && peer->connect_type != USB_PORT_NOT_USED &&
+-		    peer->location == port_dev->location) {
+-			link_peers_report(port_dev, peer);
++		if (!peer || peer->connect_type == USB_PORT_NOT_USED ||
++		    peer->location != port_dev->location)
++			continue;
++		if (!first)
++			first = peer;
++		if (peer->portnum == port_dev->portnum)
++			same_num = peer;
++		matches++;
++	}
++
++	if (!matches)
++		return 0;
++
++	/*
++	 * A location should identify one connector, so at most one port of
++	 * the peer hub can carry it.  Some firmware (e.g. Apple Mac Pro 7,1
++	 * Titan Ridge xHCI) gives every root port the same placeholder _PLD,
++	 * which makes the location useless for pairing.  Fall back to the
++	 * rule used when no location data exists: same port number.
++	 */
++	if (matches > 1 && usb_port_ambiguous_location_by_portnum) {
++		if (same_num) {
++			dev_dbg(&port_dev->dev,
++				"location 0x%08x shared by %d peer ports, peering by port number\n",
++				port_dev->location, matches);
++			link_peers_report(port_dev, same_num);
+ 			return 1; /* done */
+ 		}
++		dev_dbg(&port_dev->dev,
++			"location 0x%08x shared by %d peer ports, no same-number peer\n",
++			port_dev->location, matches);
+ 	}
+ 
+-	return 0;
++	link_peers_report(port_dev, first);
++	return 1; /* done */
+ }
+ 
+ /*

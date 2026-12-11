@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH 2/2] Revert "PCI: make Titan Ridge NHI and xHCI not
+ wake-capable on the Apple Mac Pro 7,1"
+
+Local patch 0103 cleared wake capability on the Titan Ridge NHI (15eb)
+and xHCI (15ec) to stop the machine powering on after S5. In this tree
+the only place power-off uses device wake settings is
+acpi_enable_wakeup_devices(ACPI_STATE_S5), which skips every ACPI wake
+device whose _PRW deepest state is below S5. On this machine all of
+them are S3 or S4 (XHC2-XHC7 S3, MCP0 and BR* S4; NHI0 has no _PRW).
+No PCI, pciehp, thunderbolt or xHCI shutdown path calls
+device_may_wakeup(). So power/wakeup of these functions is not read at
+S5 (from the source; t2linux/wiki#748 reports the opposite, unexplained).
+
+Its only observed effect was at runtime: pci_dev_run_wake() returned
+false for the xHCI, so runtime PME was lost and Thunderbolt hotplug
+was not detected. The xHCI runtime PM quirk now keeps it in D0.
+
+Kept separate from "ACPI: PM: disable PCIe WAKE# before S5 on the
+Mac Pro 7,1" so 0103 can be restored if testing shows the wake
+settings matter.
+
+---
+ drivers/pci/quirks.c | 18 ------------------
+ 1 file changed, 18 deletions(-)
+
+diff --git a/drivers/pci/quirks.c b/drivers/pci/quirks.c
+index 8a14a2e..50fcb66 100644
+--- a/drivers/pci/quirks.c
++++ b/drivers/pci/quirks.c
+@@ -6451,24 +6451,6 @@ static void pci_fixup_d3cold_delay_1sec(struct pci_dev *pdev)
+ }
+ DECLARE_PCI_FIXUP_FINAL(0x5555, 0x0004, pci_fixup_d3cold_delay_1sec);
+ 
+-/*
+- * Apple Mac Pro 7,1 has four Titan Ridge controllers. Left armed as wake
+- * sources, their NHI and xHCI functions power the machine back on after a
+- * shutdown (t2linux/wiki#748). Drivers enable wakeup at probe, after the
+- * sysfs default is set, so make the functions not wake-capable up front.
+- * The bridges are already disabled by default.
+- */
+-static void quirk_macpro71_titan_ridge_nowake(struct pci_dev *dev)
+-{
+-	if (!dmi_match(DMI_SYS_VENDOR, "Apple Inc.") ||
+-	    !dmi_match(DMI_PRODUCT_NAME, "MacPro7,1"))
+-		return;
+-
+-	device_set_wakeup_capable(&dev->dev, false);
+-}
+-DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_INTEL, 0x15eb, quirk_macpro71_titan_ridge_nowake);
+-DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_INTEL, 0x15ec, quirk_macpro71_titan_ridge_nowake);
+-
+ #ifdef CONFIG_PCIEAER
+ static void pci_mask_replay_timer_timeout(struct pci_dev *pdev)
+ {
+-- 
+2.56.1
+

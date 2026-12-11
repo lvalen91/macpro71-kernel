@@ -1,0 +1,33 @@
+From 3925cd06dae7cc6db7a806cb2369d3e222b7978e Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Subject: [PATCH] apfs: select CRC32 instead of the removed LIBCRC32C
+
+fs/apfs/Kconfig (added by t2 patch 8002) selects LIBCRC32C. That symbol
+no longer exists in 7.3: crc32c() is provided by lib/crc under CONFIG_CRC32
+and <linux/crc32c.h> only includes <linux/crc32.h>. The select is
+therefore dangling, and APFS_FS=m only links because CRC32 happens to be
+enabled by other users. fs/apfs/key.c calls crc32c() for name hashes, so
+select the symbol that actually provides it, as ext4, jbd2 and gfs2 do.
+
+No functional change on the macpro config (CRC32=y). Not compile-tested.
+
+---
+ fs/apfs/Kconfig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/apfs/Kconfig b/fs/apfs/Kconfig
+index 99caf20..9bf27ff 100644
+--- a/fs/apfs/Kconfig
++++ b/fs/apfs/Kconfig
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ config APFS_FS
+ 	tristate "Apple file system support"
+-	select LIBCRC32C
++	select CRC32
+ 	select ZLIB_INFLATE
+ 	select NLS
+ 	select BUFFER_HEAD
+-- 
+2.56.1
+

@@ -1,0 +1,99 @@
+From b2d63f3c8a86003a7ce928a395405eb603dfbab4 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:00:00 -0900
+Subject: [PATCH] drm/amd/pm/smu7: treat unsupported DisableEDCController as
+ nothing to disable
+
+On Polaris10/11 parts that are not "kicker" revisions (e.g. 1002:67df
+rev c0, Radeon Pro 580X in the Mac Pro 7,1) smu7_init_dpm_defaults()
+sets disable_edc_leakage_controller, so smu7_enable_dpm_tasks() sends
+PPSMC_MSG_DisableEDCController (0x317). The non-kicker SMC firmware
+(polaris10_smc.bin) does not know the message and answers 0xFE.
+Since commit 0d2d656dfeb6 ("drm/amd/pm/smu7: return error on message
+send failure") smu7_send_msg_to_smc() returns -EOPNOTSUPP for 0xFE
+instead of 0, so every boot now prints
+
+  amdgpu: Failed to populate edc leakage registers!
+
+although DPM comes up normally.
+
+The message asks for EDC to be off. On -EOPNOTSUPP, read EDC_EN of
+DIDT_{SQ,DB,TD,TCP}_EDC_CTRL, the registers the Enable path programs.
+If none is set, return 0 with a debug note; if one is set, report an
+error. The tree has no gfx8 definition of EDC_EN; bit 0 is assumed
+from the gfx9 layout. Other error codes and the Enable path are
+unchanged.
+
+Fixes: 0d2d656dfeb6 ("drm/amd/pm/smu7: return error on message send failure")
+---
+ .../drm/amd/pm/powerplay/hwmgr/smu7_hwmgr.c   | 44 +++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/pm/powerplay/hwmgr/smu7_hwmgr.c b/drivers/gpu/drm/amd/pm/powerplay/hwmgr/smu7_hwmgr.c
+index bdf1e48..acd7b15 100644
+--- a/drivers/gpu/drm/amd/pm/powerplay/hwmgr/smu7_hwmgr.c
++++ b/drivers/gpu/drm/amd/pm/powerplay/hwmgr/smu7_hwmgr.c
+@@ -1476,9 +1476,36 @@ static int smu7_program_edc_didt_registers(struct pp_hwmgr *hwmgr,
+ 	return 0;
+ }
+ 
++/*
++ * EDC_EN bit of DIDT_{SQ,DB,TD,TCP}_EDC_CTRL. The tree has no gfx8
++ * definition; bit 0 is assumed from the gfx9 layout
++ * (DIDT_SQ_EDC_CTRL__EDC_EN_MASK in gc_9_0_sh_mask.h).
++ */
++#define SMU7_DIDT_EDC_CTRL_EDC_EN_MASK	0x00000001
++
++static bool smu7_edc_controller_active(struct pp_hwmgr *hwmgr)
++{
++	static const uint32_t edc_ctrl_regs[] = {
++		ixDIDT_SQ_EDC_CTRL,
++		ixDIDT_DB_EDC_CTRL,
++		ixDIDT_TD_EDC_CTRL,
++		ixDIDT_TCP_EDC_CTRL,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(edc_ctrl_regs); i++)
++		if (cgs_read_ind_register(hwmgr->device, CGS_IND_REG__DIDT,
++					  edc_ctrl_regs[i]) &
++		    SMU7_DIDT_EDC_CTRL_EDC_EN_MASK)
++			return true;
++
++	return false;
++}
++
+ static int smu7_populate_edc_leakage_registers(struct pp_hwmgr *hwmgr)
+ {
+ 	struct smu7_hwmgr *data = (struct smu7_hwmgr *)(hwmgr->backend);
++	struct amdgpu_device *adev = hwmgr->adev;
+ 	int ret = 0;
+ 
+ 	if (!data->disable_edc_leakage_controller &&
+@@ -1497,6 +1524,23 @@ static int smu7_populate_edc_leakage_registers(struct pp_hwmgr *hwmgr)
+ 		ret = smum_send_msg_to_smc(hwmgr,
+ 					   (PPSMC_Msg)PPSMC_MSG_DisableEDCController,
+ 					   NULL);
++		/*
++		 * SMC firmware that does not know the message (e.g. the
++		 * non-kicker polaris10_smc.bin) answers 0xFE, which
++		 * smu7_send_msg_to_smc() returns as -EOPNOTSUPP. The request
++		 * is "EDC off": accept it if no EDC_EN bit is set, otherwise
++		 * report that EDC is on and could not be disabled.
++		 */
++		if (ret == -EOPNOTSUPP) {
++			if (smu7_edc_controller_active(hwmgr)) {
++				dev_err(adev->dev,
++					"EDC controller is enabled but SMC firmware cannot disable it\n");
++				return -EIO;
++			}
++			dev_dbg(adev->dev,
++				"SMC firmware does not support DisableEDCController, EDC_EN clear\n");
++			ret = 0;
++		}
+ 	}
+ 
+ 	return ret;
+-- 
+2.56.1
+

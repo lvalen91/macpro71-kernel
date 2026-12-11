@@ -1,0 +1,210 @@
+From a6bb871169ca5351c5c720938ed6d4a8322b83fb Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH 1/2] PCI/PM: Let a quirked Function recapture its Bus Number
+ after D3hot->D0
+
+A Function whose PMCSR No_Soft_Reset bit is clear is reset by a D3hot->D0
+transition and forgets the Bus Number it captured from Type 0
+Configuration Writes. Until the next Configuration Write it may send
+Messages with Requester ID Bus 00h (PCIe r6.0 sec 6.12.1.1). pci_power_up()
+writes PMCSR, waits for the device and returns; the next Configuration
+Write comes later from pci_restore_state(). Messages sent in that window
+are flagged by every Port on the path that has ACS Source Validation
+enabled (ACSViol, the Message is dropped).
+
+Some Functions also send an LTR Message at that point although their own
+LTR Mechanism Enable is clear. If the Downstream Port above has LTR
+processing disabled, which Linux does when the Root Port lacks LTR, it
+logs an Unsupported Request.
+
+Add a pci_dev flag, bus_capture_quirk. For a flagged device that leaves
+D3hot or D3cold, pci_power_up() now clears ACS SV on every Port above it,
+lets the Downstream Port directly above process LTR, brings the device to
+D0, writes the read-only Vendor ID to make the Function capture its Bus
+Number (the method of aa667c6408d2, "PCI: Workaround IDT switch ACS Source
+Validation erratum"), and restores the Port settings. A mutex serialises
+this because Ports, the Root Port at least, can be shared by several
+flagged devices. Unflagged devices take the unchanged path.
+
+Cost: ACS SV is cleared up to and including the Root Port, so for the
+length of the transition (the D3hot delay plus any platform _PS0 time)
+Source Validation is off for every device below that Root Port, not only
+for the flagged Function.
+
+---
+ drivers/pci/pci.c   | 136 ++++++++++++++++++++++++++++++++++++++++----
+ include/linux/pci.h |   3 +
+ 2 files changed, 127 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/pci/pci.c b/drivers/pci/pci.c
+index 7c6f2ab..cacfa65 100644
+--- a/drivers/pci/pci.c
++++ b/drivers/pci/pci.c
+@@ -1315,18 +1315,7 @@ static int pci_dev_wait(struct pci_dev *dev, char *reset_type, int timeout)
+ 	return 0;
+ }
+ 
+-/**
+- * pci_power_up - Put the given device into D0
+- * @dev: PCI device to power up
+- *
+- * On success, return 0 or 1, depending on whether or not it is necessary to
+- * restore the device's BARs subsequently (1 is returned in that case).
+- *
+- * On failure, return a negative error code.  Always return failure if @dev
+- * lacks a Power Management Capability, even if the platform was able to
+- * put the device in D0 via non-PCI means.
+- */
+-int pci_power_up(struct pci_dev *dev)
++static int __pci_power_up(struct pci_dev *dev)
+ {
+ 	bool need_restore;
+ 	pci_power_t state;
+@@ -1405,6 +1394,129 @@ end:
+ 	return 0;
+ }
+ 
++#define PCI_BUS_CAPTURE_MAX_PORTS	8
++
++/* Ports such as a Root Port can be shared by several quirked Functions */
++static DEFINE_MUTEX(pci_bus_capture_lock);
++
++struct pci_bus_capture_hold {
++	struct pci_dev	*port[PCI_BUS_CAPTURE_MAX_PORTS];
++	u16		acs_ctrl[PCI_BUS_CAPTURE_MAX_PORTS];
++	unsigned int	nr_ports;
++	struct pci_dev	*ltr_port;
++};
++
++/*
++ * A Function reset by a D3hot->D0 transition (No_Soft_Reset clear) or by
++ * removal of main power loses the Bus Number it captured from Type 0
++ * Configuration Writes.  Until the next Configuration Write it may send
++ * Messages with Requester ID Bus 00h, which PCIe r6.0 sec 6.12.1.1 permits.
++ * Ports above it with ACS Source Validation enabled log such Messages as ACS
++ * Violations and drop them.  Some Functions (bus_capture_quirk) also send an
++ * LTR Message at that point even though their LTR Mechanism Enable is clear;
++ * the Downstream Port above them logs an Unsupported Request unless it is
++ * set to process LTR Messages.
++ *
++ * For such Functions, clear ACS SV on every Port on the path and let the
++ * Downstream Port directly above process LTR while the Function is brought
++ * to D0.  Afterwards a Configuration Write makes the Function capture its
++ * Bus Number again (as the IDT workaround in commit aa667c6408d2 does) and
++ * the original Port settings are restored.
++ */
++static void pci_bus_capture_hold(struct pci_dev *dev,
++				 struct pci_bus_capture_hold *hold)
++{
++	struct pci_dev *bridge = pci_upstream_bridge(dev);
++	struct pci_dev *port;
++	u32 cap;
++	u16 ctrl;
++
++	hold->nr_ports = 0;
++	hold->ltr_port = NULL;
++
++	for (port = bridge; port; port = pci_upstream_bridge(port)) {
++		if (!port->acs_cap)
++			continue;
++		if (hold->nr_ports == PCI_BUS_CAPTURE_MAX_PORTS)
++			break;
++
++		pci_read_config_word(port, port->acs_cap + PCI_ACS_CTRL, &ctrl);
++		if (PCI_POSSIBLE_ERROR(ctrl) || !(ctrl & PCI_ACS_SV))
++			continue;
++
++		pci_write_config_word(port, port->acs_cap + PCI_ACS_CTRL,
++				      ctrl & ~PCI_ACS_SV);
++		hold->port[hold->nr_ports] = port;
++		hold->acs_ctrl[hold->nr_ports] = ctrl;
++		hold->nr_ports++;
++	}
++
++	if (bridge && pcie_downstream_port(bridge) &&
++	    !pcie_capability_read_dword(bridge, PCI_EXP_DEVCAP2, &cap) &&
++	    (cap & PCI_EXP_DEVCAP2_LTR) &&
++	    !pcie_capability_read_word(bridge, PCI_EXP_DEVCTL2, &ctrl) &&
++	    !(ctrl & PCI_EXP_DEVCTL2_LTR_EN)) {
++		pcie_capability_set_word(bridge, PCI_EXP_DEVCTL2,
++					 PCI_EXP_DEVCTL2_LTR_EN);
++		hold->ltr_port = bridge;
++	}
++
++	pci_dbg(dev, "bus number capture: ACS SV cleared on %u port(s)%s\n",
++		hold->nr_ports, hold->ltr_port ? ", LTR processing enabled" : "");
++}
++
++static void pci_bus_capture_release(struct pci_dev *dev,
++				    struct pci_bus_capture_hold *hold,
++				    bool accessible)
++{
++	unsigned int i;
++
++	/*
++	 * Any Type 0 Configuration Write completed by the Function makes it
++	 * capture its Bus and Device Number.  The Vendor ID is read-only, so
++	 * writing it has no other effect.
++	 */
++	if (accessible)
++		pci_write_config_word(dev, PCI_VENDOR_ID, 0);
++
++	if (hold->ltr_port)
++		pcie_capability_clear_word(hold->ltr_port, PCI_EXP_DEVCTL2,
++					   PCI_EXP_DEVCTL2_LTR_EN);
++
++	for (i = hold->nr_ports; i-- > 0; )
++		pci_write_config_word(hold->port[i],
++				      hold->port[i]->acs_cap + PCI_ACS_CTRL,
++				      hold->acs_ctrl[i]);
++}
++
++/**
++ * pci_power_up - Put the given device into D0
++ * @dev: PCI device to power up
++ *
++ * On success, return 0 or 1, depending on whether or not it is necessary to
++ * restore the device's BARs subsequently (1 is returned in that case).
++ *
++ * On failure, return a negative error code.  Always return failure if @dev
++ * lacks a Power Management Capability, even if the platform was able to
++ * put the device in D0 via non-PCI means.
++ */
++int pci_power_up(struct pci_dev *dev)
++{
++	struct pci_bus_capture_hold hold;
++	int ret;
++
++	if (!dev->bus_capture_quirk || dev->current_state < PCI_D3hot)
++		return __pci_power_up(dev);
++
++	mutex_lock(&pci_bus_capture_lock);
++	pci_bus_capture_hold(dev, &hold);
++	ret = __pci_power_up(dev);
++	pci_bus_capture_release(dev, &hold, ret >= 0);
++	mutex_unlock(&pci_bus_capture_lock);
++
++	return ret;
++}
++
+ /**
+  * pci_set_full_power_state - Put a PCI device into D0 and update its state
+  * @dev: PCI device to power up
+diff --git a/include/linux/pci.h b/include/linux/pci.h
+index 97a1096..9a13112 100644
+--- a/include/linux/pci.h
++++ b/include/linux/pci.h
+@@ -419,6 +419,9 @@ struct pci_dev {
+ 	unsigned int	d2_support:1;	/* Low power state D2 is supported */
+ 	unsigned int	no_d1d2:1;	/* D1 and D2 are forbidden */
+ 	unsigned int	no_d3cold:1;	/* D3cold is forbidden */
++	unsigned int	bus_capture_quirk:1;	/* Sends Messages before it
++						   recaptures its Bus Number
++						   after a D3hot->D0 reset */
+ 	unsigned int	bridge_d3:1;	/* Allow D3 for bridge */
+ 	unsigned int	d3cold_allowed:1;	/* D3cold is allowed by user */
+ 	unsigned int	mmio_always_on:1;	/* Disallow turning off io/mem
+-- 
+2.56.1
+

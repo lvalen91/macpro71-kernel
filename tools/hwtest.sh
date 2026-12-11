@@ -62,7 +62,8 @@ t_boot() {
 	[ "$B" = 0 ] && chk "intm_reap quirk active" "$(grep -c '^intm_reap$' /sys/class/nvme/nvme0/quirks 2>/dev/null)" 1
 	echo "-- Wi-Fi P2P (#25; 0119 if present)"
 	chk "brcmf_p2p errors" "$(kcount 'brcmf_p2p_(set_firmware|create_p2pdev).*(failed|error)')" 0
-	[ "$B" = 0 ] && chk "wiphy P2P modes" "$(iw phy phy0 info 2>/dev/null | grep -c P2P)" 0
+	# only interface modes + combinations; the TX/RX frame-type lists always name P2P (static mgmt_stypes)
+	[ "$B" = 0 ] && chk "wiphy P2P modes" "$(iw phy phy0 info 2>/dev/null | awk '/^\tSupported interface modes:|^\tsoftware interface modes|^\tvalid interface combinations:/{f=1;next} /^\t[^\t]/{f=0} f' | grep -c P2P)" 0
 	chk "wpa_supplicant p2p-dev -52" "$(journalctl -b "$B" -o cat --no-pager | grep -c 'Failed to create interface p2p-dev-')" 0
 	echo "-- userspace (#27: iSCSI dispatcher override)"
 	chk "iscsi reload on inactive unit" "$(journalctl -b "$B" -o cat --no-pager | grep -c 'iscsi.service: Unit cannot be reloaded because it is inactive')" 0
@@ -88,7 +89,9 @@ t_bt() {
 	[ "$c" -gt 0 ] && pass "scan: $c devices" || bad "scan: 0 devices"
 	e=$(journalctl -k --since "$since" -o cat --no-pager | grep -cE 'hci0: .*(timeout|failed|Frame reassembly)')
 	chk "hci0 errors during test" "$e" 0
-	info "address $(bluetoothctl show | awk '/^Controller/{print $2}'), LE PHYs: $(btmgmt phy 2>/dev/null | grep -i 'selected' | head -1)"
+	# btmgmt phy needs CAP_NET_ADMIN: use sudo -n, report the failure instead of an empty field
+	ph=$(sudo -n btmgmt phy 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -iE 'selected|failed|password' | head -1)
+	info "address $(bluetoothctl show | awk '/^Controller/{print $2}'), PHYs: ${ph:-btmgmt gave no output}"
 }
 
 t_hotplug() {
@@ -109,7 +112,7 @@ t_nvme() {
 	    --name=mixed --rw=randrw --rwmixread=70 --bssplit=4k/50:16k/20:64k/20:1m/10 --iodepth=32 --size=40g \
 	    --name=verify --rw=randwrite --bs=16k --iodepth=8 --size=20g --verify=crc32c --verify_backlog=4096 --verify_fatal=1 \
 	    --name=seqread --rw=read --bs=1m --iodepth=8 --size=20g \
-	    --output-format=json > $d.json 2>$d.err
+	    --output-format=json --output=$d.json >/dev/null 2>$d.err   # --output: stdout also carries job header lines
 	rc=$?
 	rm -rf $d
 	info "max completion latency (ms): $(jq '[.jobs[] | (.read.clat_ns.max, .write.clat_ns.max)] | max / 1e6' $d.json 2>/dev/null)"

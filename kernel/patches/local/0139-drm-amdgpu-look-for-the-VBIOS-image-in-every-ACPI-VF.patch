@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:30:00 +0000
+Subject: [PATCH] drm/amdgpu: look for the VBIOS image in every ACPI VFCT table
+
+amdgpu_acpi_vfct_bios() only fetches the first VFCT table
+(acpi_get_table("VFCT", 1, ...)) and walks the image entries inside it.
+Some firmware publishes one VFCT table per GPU instead of one table with
+several entries.  The Apple Mac Pro 7,1 installs two VFCT tables when
+two MPX GPUs are fitted:
+
+  VFCT #1: bus 0x09 1002:73a2, ImageLength 0xaa00, then a zero entry
+  VFCT #2: bus 0x12 1002:67df, ImageLength 0xec00, then a zero entry
+
+Both tables are well formed.  The second GPU never finds its image,
+falls out of the entry loop and logs the misleading
+
+  ACPI VFCT table present but broken (too short #2),skipping
+
+before reading the VBIOS from the ROM BAR instead.
+
+Walk every VFCT instance until acpi_get_table() fails, keep the per
+entry bounds checks, and stop searching only when a matching image is
+found or a matching image fails check_atom_bios().  A malformed table
+no longer prevents a later table from being used.  When no table holds
+an image for the device, say that instead of calling the table broken.
+
+Systems with a single VFCT table select the same image as before; only
+the log text changes.
+
+Also check the kmemdup() result explicitly.
+
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c | 79 ++++++++++++++++++------
+ 1 file changed, 59 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c
+index 08ed1eb..194ec77 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_bios.c
+@@ -417,20 +417,26 @@ static int amdgpu_acpi_vfct_match(struct amdgpu_device *adev,
+ 	return 0;
+ }
+ 
+-static bool amdgpu_acpi_vfct_bios(struct amdgpu_device *adev)
++/*
++ * Look for an image matching @adev in one VFCT table.
++ *
++ * Returns 0 if a valid image was found and copied to adev->bios,
++ * -ENODEV if this table holds no image for the device, -EINVAL if the
++ * table is malformed, -ENOMEM on allocation failure, or -EIO if the
++ * matching image fails the ATOM BIOS check.
++ */
++static int amdgpu_acpi_vfct_bios_table(struct amdgpu_device *adev,
++				       struct acpi_table_header *hdr,
++				       u32 instance)
+ {
+-	struct acpi_table_header *hdr;
+-	acpi_size tbl_size;
++	acpi_size tbl_size = hdr->length;
+ 	UEFI_ACPI_VFCT *vfct;
+ 	unsigned int offset;
+-	bool r = false;
+ 
+-	if (!ACPI_SUCCESS(acpi_get_table("VFCT", 1, &hdr)))
+-		return false;
+-	tbl_size = hdr->length;
+ 	if (tbl_size < sizeof(UEFI_ACPI_VFCT)) {
+-		dev_info(adev->dev, "ACPI VFCT table present but broken (too short #1),skipping\n");
+-		goto out;
++		dev_info(adev->dev, "ACPI VFCT table #%u too short, skipping\n",
++			 instance);
++		return -EINVAL;
+ 	}
+ 
+ 	vfct = (UEFI_ACPI_VFCT *)hdr;
+@@ -442,14 +448,16 @@ static bool amdgpu_acpi_vfct_bios(struct amdgpu_device *adev)
+ 
+ 		offset += sizeof(VFCT_IMAGE_HEADER);
+ 		if (offset > tbl_size) {
+-			dev_info(adev->dev, "ACPI VFCT image header truncated,skipping\n");
+-			goto out;
++			dev_info(adev->dev, "ACPI VFCT table #%u image header truncated, skipping\n",
++				 instance);
++			return -EINVAL;
+ 		}
+ 
+ 		offset += vhdr->ImageLength;
+ 		if (offset > tbl_size) {
+-			dev_info(adev->dev, "ACPI VFCT image truncated,skipping\n");
+-			goto out;
++			dev_info(adev->dev, "ACPI VFCT table #%u image truncated, skipping\n",
++				 instance);
++			return -EINVAL;
+ 		}
+ 
+ 		if (vhdr->ImageLength &&
+@@ -457,22 +465,53 @@ static bool amdgpu_acpi_vfct_bios(struct amdgpu_device *adev)
+ 			adev->bios = kmemdup(&vbios->VbiosContent,
+ 					     vhdr->ImageLength,
+ 					     GFP_KERNEL);
++			if (!adev->bios)
++				return -ENOMEM;
+ 
+ 			if (!check_atom_bios(adev, vhdr->ImageLength)) {
+ 				amdgpu_bios_release(adev);
+-				goto out;
++				return -EIO;
+ 			}
+ 			adev->bios_size = vhdr->ImageLength;
+-			r = true;
+-			goto out;
++			return 0;
+ 		}
+ 	}
+ 
+-	dev_info(adev->dev, "ACPI VFCT table present but broken (too short #2),skipping\n");
++	return -ENODEV;
++}
++
++/*
++ * Firmware may publish the VBIOS images either as several entries in one
++ * VFCT table or as one VFCT table per GPU (e.g. Apple Mac Pro 7,1 installs
++ * one VFCT per MPX module, each with a single image plus a zero-length
++ * terminator entry).  Walk every VFCT instance.
++ */
++static bool amdgpu_acpi_vfct_bios(struct amdgpu_device *adev)
++{
++	struct acpi_table_header *hdr;
++	bool found_table = false;
++	u32 instance;
++	int r;
++
++	for (instance = 1; ; instance++) {
++		if (!ACPI_SUCCESS(acpi_get_table("VFCT", instance, &hdr)))
++			break;
++		found_table = true;
++
++		r = amdgpu_acpi_vfct_bios_table(adev, hdr, instance);
++		acpi_put_table(hdr);
++
++		if (!r)
++			return true;
++		/* matching image present but unusable: fall back to other sources */
++		if (r == -EIO || r == -ENOMEM)
++			return false;
++	}
++
++	if (found_table)
++		dev_info(adev->dev, "no VBIOS image for this device in ACPI VFCT, skipping\n");
+ 
+-out:
+-	acpi_put_table(hdr);
+-	return r;
++	return false;
+ }
+ #else
+ static inline bool amdgpu_acpi_vfct_bios(struct amdgpu_device *adev)

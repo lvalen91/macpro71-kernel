@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:00:00 +0000
+Subject: [PATCH] drm/amdgpu: resync PRT state in GMC v6/v7/v8 GART enable
+
+On GMC v6/v7/v8 the PTE PRT bit is ignored (get_vm_pte() strips
+AMDGPU_PTE_PRT). PRT is a global switch, gmc_v*_0_set_prt(): it sets
+the VM_PRT_CNTL fault-suppression bits and opens the four
+VM_PRT_APERTURE ranges over the user VA space. amdgpu_vm_prt_get/put()
+count users in num_prt_users and call set_prt() only on 0->1 and 1->0.
+
+COMMON and GMC hw_init also run on resume and GPU reset recovery and
+reload golden registers that write VM_PRT_APERTURE*_LOW_ADDR =
+0x0fffffff (0xffffffff for APERTURE0 on SI), which closes the
+apertures: on v6 (Tahiti, Pitcairn, Verde, Oland, Hainan) from
+si_common_hw_init(), on v7 (Iceland) and v8 (Tonga, Fiji,
+Polaris10/11/12, VegaM) from gmc_v*_0_hw_init(). The SR-IOV VF lists
+for Tonga/Fiji in mxgpu_vi.c do the same. num_prt_users is left as
+is and set_prt() is not called, so a PRT mapping held across resume
+or reset leaves the apertures closed until the count drops to 0 and
+rises again. Whether the ASIC reset itself also clears VM_PRT_CNTL is
+not verified.
+
+Make amdgpu_vm_update_prt_state() non-static and call it from the
+v6/v7/v8 GART enable path after the default fault setup, so the PRT
+registers match num_prt_users after every hw_init. The COMMON block
+is resumed before GMC, so the GMC call runs after the SI golden writes.
+With no PRT users this writes the state set_prt(false) already writes
+when the last user goes away.
+
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c | 7 ++++++-
+ drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h | 1 +
+ drivers/gpu/drm/amd/amdgpu/gmc_v6_0.c  | 3 +++
+ drivers/gpu/drm/amd/amdgpu/gmc_v7_0.c  | 3 +++
+ drivers/gpu/drm/amd/amdgpu/gmc_v8_0.c  | 3 +++
+ 5 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 33ed753..9ffaf12 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -1445,8 +1445,13 @@ error_free:
+  * amdgpu_vm_update_prt_state - update the global PRT state
+  *
+  * @adev: amdgpu_device pointer
++ *
++ * Program the hardware PRT state from the current number of PRT users.
++ * Also called from the GMC v6/v7/v8 GART enable path, because hw_init
++ * (boot, resume, GPU reset) can leave the PRT registers out of sync with
++ * num_prt_users.
+  */
+-static void amdgpu_vm_update_prt_state(struct amdgpu_device *adev)
++void amdgpu_vm_update_prt_state(struct amdgpu_device *adev)
+ {
+ 	unsigned long flags;
+ 	bool enable;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index 7e60c77..de35954 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -497,6 +497,7 @@ extern const struct amdgpu_vm_update_funcs amdgpu_vm_sdma_funcs;
+ 
+ void amdgpu_vm_manager_init(struct amdgpu_device *adev);
+ void amdgpu_vm_manager_fini(struct amdgpu_device *adev);
++void amdgpu_vm_update_prt_state(struct amdgpu_device *adev);
+ 
+ long amdgpu_vm_wait_idle(struct amdgpu_vm *vm, long timeout);
+ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm, int32_t xcp_id);
+diff --git a/drivers/gpu/drm/amd/amdgpu/gmc_v6_0.c b/drivers/gpu/drm/amd/amdgpu/gmc_v6_0.c
+index b490989..9c1a541 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gmc_v6_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gmc_v6_0.c
+@@ -548,6 +548,9 @@ static int gmc_v6_0_gart_enable(struct amdgpu_device *adev)
+ 	else
+ 		gmc_v6_0_set_fault_enable_default(adev, true);
+ 
++	/* hw_init also runs on resume/reset: resync PRT with num_prt_users */
++	amdgpu_vm_update_prt_state(adev);
++
+ 	gmc_v6_0_flush_gpu_tlb(adev, 0, 0, 0);
+ 	drm_info(adev_to_drm(adev), "PCIE GART of %uM enabled (table at 0x%016llX).\n",
+ 		 (unsigned int)(adev->gmc.gart_size >> 20),
+diff --git a/drivers/gpu/drm/amd/amdgpu/gmc_v7_0.c b/drivers/gpu/drm/amd/amdgpu/gmc_v7_0.c
+index 98db62c..3d43e29 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gmc_v7_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gmc_v7_0.c
+@@ -692,6 +692,9 @@ static int gmc_v7_0_gart_enable(struct amdgpu_device *adev)
+ 	else
+ 		gmc_v7_0_set_fault_enable_default(adev, true);
+ 
++	/* hw_init also runs on resume/reset: resync PRT with num_prt_users */
++	amdgpu_vm_update_prt_state(adev);
++
+ 	if (adev->asic_type == CHIP_KAVERI) {
+ 		tmp = RREG32(mmCHUB_CONTROL);
+ 		tmp &= ~BYPASS_VM;
+diff --git a/drivers/gpu/drm/amd/amdgpu/gmc_v8_0.c b/drivers/gpu/drm/amd/amdgpu/gmc_v8_0.c
+index 64ebedc..01a83e6 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gmc_v8_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gmc_v8_0.c
+@@ -894,6 +894,9 @@ static int gmc_v8_0_gart_enable(struct amdgpu_device *adev)
+ 	else
+ 		gmc_v8_0_set_fault_enable_default(adev, true);
+ 
++	/* hw_init also runs on resume/reset: resync PRT with num_prt_users */
++	amdgpu_vm_update_prt_state(adev);
++
+ 	gmc_v8_0_flush_gpu_tlb(adev, 0, 0, 0);
+ 	drm_info(adev_to_drm(adev), "PCIE GART of %uM enabled (table at 0x%016llX).\n",
+ 		 (unsigned int)(adev->gmc.gart_size >> 20),
+-- 
+2.56.1
+

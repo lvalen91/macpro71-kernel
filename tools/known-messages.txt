@@ -27,6 +27,8 @@
 38	dbus-broker-launch\[[0-9]+\]: Activation request for '[^']+' failed\.|Activation request for '[^']+' failed\.
 38	Failed to acquire peer PID: No such process
 39	kauditd_printk_skb: [0-9]+ callbacks suppressed
+39	audit: printk fallback: [0-9]+ records rate limited since the last report
 40	^BUG: sleeping function called from invalid context .* \| .*dcn30_clock_source_create\+
 41	^\*+ \| .*IOMMU DebugFS SUPPORT HAS BEEN ENABLED IN THIS KERNEL
 42	brcmfmac: brcmf_(fw_alloc_request: using brcm/brcmfmac|c_process_txcap_blob: TxCap blob found, loading|c_preinit_dcmds: Firmware: BCM)
+57	amdgpu [0-9a-f:.]+: Disabling VM faults because of PRT request!

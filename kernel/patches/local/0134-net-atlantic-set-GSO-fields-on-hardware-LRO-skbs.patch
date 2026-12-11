@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:30:00 -0900
+Subject: [PATCH] net: atlantic: set GSO fields on hardware LRO skbs
+
+With LRO enabled (the driver default) the B0/A2 hardware coalesces TCP
+segments and the driver passes the result to napi_gro_receive() as one
+skb, but it never sets skb_shinfo()->gso_size, gso_type or gso_segs.
+
+TCP then takes skb->len as the peer's segment size in
+tcp_measure_rcv_mss() and prints the one-time warning
+
+  TCP: enp3s0: Driver has suspect GRO implementation, TCP performance
+  may be compromised.
+
+GRO also counts the skb as one segment, and if it holds the skb
+unmerged it stores the whole payload as gso_size, so a later merge
+carries a bogus MSS as well.
+
+The receive write-back descriptor does not report the segment size.
+Derive it from the device MTU and the IP/TCP header length, as vmxnet3
+does when its device gives no MSS. Do this only for chains the hardware
+marked as RSC (RSCCNT != 0 in any descriptor) whose TCP payload is
+larger than one MTU-sized segment. Set gso_segs too; GRO needs it (see
+"net/mlx5: Correctly set gso_size when LRO is used").
+
+The MTU-derived gso_size is an upper bound: if the peer's MSS is
+smaller (path MTU, MSS clamping), gso_size is too high and gso_segs too
+low by that ratio. TCP clamps rcv_mss to advmss and LRO is off when
+forwarding, so the fields are not used to resegment.
+
+Seen on a Mac Pro 7,1 (AQC107, LRO on, MTU 1500): the warning appears
+once per boot under normal traffic while InLroPackets is non-zero.
+
+Fixes: 018423e90bee ("net: ethernet: aquantia: Add ring support code")
+---
+ drivers/net/ethernet/aquantia/atlantic/aq_ring.c | 79 ++++++++++++++++++++++++
+ 1 file changed, 79 insertions(+)
+
+diff --git a/drivers/net/ethernet/aquantia/atlantic/aq_ring.c b/drivers/net/ethernet/aquantia/atlantic/aq_ring.c
+index e1193c6..734e130 100644
+--- a/drivers/net/ethernet/aquantia/atlantic/aq_ring.c
++++ b/drivers/net/ethernet/aquantia/atlantic/aq_ring.c
+@@ -19,6 +19,9 @@
+ #include <linux/bpf_trace.h>
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/tcp.h>
+ 
+ static void aq_get_rxpages_xdp(struct aq_ring_buff_s *buff,
+ 			       struct xdp_buff *xdp)
+@@ -578,6 +581,77 @@ static bool aq_add_rx_fragment(struct device *dev,
+ 	return false;
+ }
+ 
++/* Hardware LRO (RSC) hands up one skb that carries several TCP segments.
++ * The stack must see such an skb as a GSO packet: without gso_size TCP
++ * takes the whole payload as the peer's segment size (tcp_measure_rcv_mss()
++ * prints "Driver has suspect GRO implementation") and GRO counts the skb
++ * as a single segment.
++ *
++ * The B0/A2 receive write-back descriptor does not report the segment
++ * size, so derive it from the MTU and the L3/L4 header length of this
++ * packet, as vmxnet3 does when its device reports no MSS. If the peer's
++ * MSS is smaller than that, gso_size is an upper bound and gso_segs is
++ * too low.
++ */
++static void aq_rx_set_lro_gso(struct sk_buff *skb, unsigned int mtu)
++{
++	unsigned int l3_len, hdr_len, payload, mss;
++	const struct tcphdr *th;
++	unsigned int gso_type;
++	struct tcphdr _th;
++	u8 l4_proto;
++
++	switch (skb->protocol) {
++	case htons(ETH_P_IP): {
++		struct iphdr _iph;
++		const struct iphdr *iph;
++
++		iph = skb_header_pointer(skb, 0, sizeof(_iph), &_iph);
++		if (!iph || iph->ihl < 5)
++			return;
++		l3_len = iph->ihl * 4;
++		l4_proto = iph->protocol;
++		gso_type = SKB_GSO_TCPV4;
++		break;
++	}
++	case htons(ETH_P_IPV6): {
++		struct ipv6hdr _ip6h;
++		const struct ipv6hdr *ip6h;
++
++		ip6h = skb_header_pointer(skb, 0, sizeof(_ip6h), &_ip6h);
++		if (!ip6h)
++			return;
++		l3_len = sizeof(*ip6h);
++		l4_proto = ip6h->nexthdr;
++		gso_type = SKB_GSO_TCPV6;
++		break;
++	}
++	default:
++		return;
++	}
++
++	if (l4_proto != IPPROTO_TCP)
++		return;
++
++	th = skb_header_pointer(skb, l3_len, sizeof(_th), &_th);
++	if (!th || th->doff < 5)
++		return;
++
++	hdr_len = l3_len + th->doff * 4;
++	if (skb->len <= hdr_len || mtu <= hdr_len)
++		return;
++
++	payload = skb->len - hdr_len;
++	mss = mtu - hdr_len;
++	/* Fits in one wire frame: nothing was coalesced. */
++	if (payload <= mss)
++		return;
++
++	skb_shinfo(skb)->gso_type = gso_type;
++	skb_shinfo(skb)->gso_size = mss;
++	skb_shinfo(skb)->gso_segs = DIV_ROUND_UP(payload, mss);
++}
++
+ static int __aq_ring_rx_clean(struct aq_ring_s *self, struct napi_struct *napi,
+ 			      int *work_done, int budget)
+ {
+@@ -593,6 +667,7 @@ static int __aq_ring_rx_clean(struct aq_ring_s *self, struct napi_struct *napi,
+ 		struct sk_buff *skb = NULL;
+ 		unsigned int next_ = 0U;
+ 		unsigned int i = 0U;
++		bool is_lro = buff->is_lro;
+ 		u16 hdr_len;
+ 
+ 		if (buff->is_cleaned)
+@@ -715,6 +790,7 @@ static int __aq_ring_rx_clean(struct aq_ring_s *self, struct napi_struct *napi,
+ 						self->frame_max);
+ 				page_ref_inc(buff_->rxdata.page);
+ 				buff_->is_cleaned = 1;
++				is_lro |= buff_->is_lro;
+ 
+ 				buff->is_ip_cso &= buff_->is_ip_cso;
+ 				buff->is_udp_cso &= buff_->is_udp_cso;
+@@ -732,6 +808,9 @@ static int __aq_ring_rx_clean(struct aq_ring_s *self, struct napi_struct *napi,
+ 
+ 		aq_rx_checksum(self, buff, skb);
+ 
++		if (is_lro)
++			aq_rx_set_lro_gso(skb, READ_ONCE(ndev->mtu));
++
+ 		skb_set_hash(skb, buff->rss_hash,
+ 			     buff->is_hash_l4 ? PKT_HASH_TYPE_L4 :
+ 			     PKT_HASH_TYPE_NONE);
+-- 
+2.47.0
+

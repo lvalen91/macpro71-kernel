@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mfd: lpc_ich: Drop Lewisburg, its TCO lives behind the SMBus
+ function
+
+Lewisburg (C620) was added in commit 6223a3093585 ("mfd: lpc_ich: Intel
+device IDs for PCH") with iTCO_version = 2, i.e. the ICH-style layout:
+ACPI base (ABASE) at LPC config 0x40 and the NO_REBOOT bit in the RCBA
+GCS register (RCBA at LPC config 0xf0).
+
+Lewisburg is a Sunrise Point derivative and has neither: the ACPI base
+moved to the PMC function (D31:F2, offset 0x40), RCBA no longer exists,
+and the TCO block is described by TCOBASE/TCOCTL in the SMBus function
+(D31:F4, 0x50/0x54) with NO_REBOOT in the SMBus private config space
+behind P2SB. i2c-i801 already creates the "iTCO_wdt" platform device
+for the Lewisburg SMBus IDs (FEATURE_TCO_SPT), exactly as it does for
+Sunrise Point, whose LPC IDs were never added to this driver.
+
+On a Lewisburg system the LPC registers read 0, so lpc_ich_init_wdt()
+always fails with "I/O space for ACPI uninitialized", Lewisburg has no
+GPIO/pinctrl/SPI cell here (GPIO is pinctrl-lewisburg via ACPI, SPI is
+the separate D31:F5 function), and probe ends with
+"No MFD cells added" and -ENODEV on every boot. If firmware ever did
+place something non-zero there, lpc_ich would register a second
+"iTCO_wdt" device with a bogus GCS resource that collides with the one
+from i2c-i801.
+
+Remove the Lewisburg chipset entry and its PCI IDs.
+
+Observed on a Mac Pro 7,1 (C621, 8086:a1c1): LPC 0x40/0x44/0xf0 read 0,
+PMC 0x40 = ABASE 0x1800, SMBus TCOBASE = 0x1860 with TCOCTL.TCO_EN set,
+and i2c-i801 registers iTCO_wdt at 0x1860-0x187f.
+
+Fixes: 6223a3093585 ("mfd: lpc_ich: Intel device IDs for PCH")
+---
+ drivers/mfd/lpc_ich.c | 14 --------------
+ 1 file changed, 14 deletions(-)
+
+diff --git a/drivers/mfd/lpc_ich.c b/drivers/mfd/lpc_ich.c
+index d2efcc9..0177cd9 100644
+--- a/drivers/mfd/lpc_ich.c
++++ b/drivers/mfd/lpc_ich.c
+@@ -351,7 +351,6 @@ enum lpc_chipsets {
+ 	LPC_COLETO,	/* Coleto Creek */
+ 	LPC_WPT_LP,	/* Wildcat Point-LP */
+ 	LPC_BRASWELL,	/* Braswell SoC */
+-	LPC_LEWISBURG,	/* Lewisburg */
+ 	LPC_9S,		/* 9 Series */
+ 	LPC_APL,	/* Apollo Lake SoC */
+ 	LPC_DNV,	/* Denverton SoC */
+@@ -685,10 +684,6 @@ static struct lpc_ich_info lpc_chipset_info[] = {
+ 		.iTCO_version = 3,
+ 		.spi_type = INTEL_SPI_BYT,
+ 	},
+-	[LPC_LEWISBURG] = {
+-		.name = "Lewisburg",
+-		.iTCO_version = 2,
+-	},
+ 	[LPC_9S] = {
+ 		.name = "9 Series",
+ 		.iTCO_version = 2,
+@@ -949,15 +944,6 @@ static const struct pci_device_id lpc_ich_ids[] = {
+ 	{ PCI_VDEVICE(INTEL, 0x9cc6), .driver_data = LPC_WPT_LP },
+ 	{ PCI_VDEVICE(INTEL, 0x9cc7), .driver_data = LPC_WPT_LP },
+ 	{ PCI_VDEVICE(INTEL, 0x9cc9), .driver_data = LPC_WPT_LP },
+-	{ PCI_VDEVICE(INTEL, 0xa1c1), .driver_data = LPC_LEWISBURG },
+-	{ PCI_VDEVICE(INTEL, 0xa1c2), .driver_data = LPC_LEWISBURG },
+-	{ PCI_VDEVICE(INTEL, 0xa1c3), .driver_data = LPC_LEWISBURG },
+-	{ PCI_VDEVICE(INTEL, 0xa1c4), .driver_data = LPC_LEWISBURG },
+-	{ PCI_VDEVICE(INTEL, 0xa1c5), .driver_data = LPC_LEWISBURG },
+-	{ PCI_VDEVICE(INTEL, 0xa1c6), .driver_data = LPC_LEWISBURG },
+-	{ PCI_VDEVICE(INTEL, 0xa1c7), .driver_data = LPC_LEWISBURG },
+-	{ PCI_VDEVICE(INTEL, 0xa242), .driver_data = LPC_LEWISBURG },
+-	{ PCI_VDEVICE(INTEL, 0xa243), .driver_data = LPC_LEWISBURG },
+ 	{ },			/* End of list */
+ };
+ MODULE_DEVICE_TABLE(pci, lpc_ich_ids);
+-- 
+2.47.0

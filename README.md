@@ -17,7 +17,7 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
 - Local patches (`kernel/patches/local/`):
   - `0101` ACPI EC: 10 ms transaction timeout on MacPro7,1 (DMI quirk, skipped if `acpi.ec_delay` is set). Verified
   - `0102` hwmon macsmc: return fan write errors (they were turned into success); fan control on by default on x86
-  - `0103` PCI: Titan Ridge NHI/xHCI not wake-capable on MacPro7,1
+  - `0103` PCI: Titan Ridge NHI/xHCI not wake-capable on MacPro7,1. Reverted by `0122` in macpro11 (no S5 effect; broke TB hotplug)
   - `0104` (opt-in skip of the legacy EC) dropped in macpro3: the DSDT needs the EC region (see `docs/research.md`)
   - `0105` x86/rtc: NTP sync writes `macsmc-rtc`, not CMOS, on T2 Macs (backport of the `rtc.c` hunk of t2 `8bd72a8`; T2-Debian-and-Ubuntu-Kernel#237)
   - `0106` rtc-macsmc: latch `CLKL` again instead of returning `-EAGAIN` (T2-Debian-and-Ubuntu-Kernel#238)
@@ -34,22 +34,39 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
   - `0117` drm/amd/display dcn30: FPU section only around FP code (sleeping allocation with preemption off, W6900X)
   - `0118` nvme-pci: mask INTMS while reaping on the T2 ANS2 (`106b:2005`, single MSI); quirk `intm_reap`, off with `nvme.quirks=106b:2005:^intm_reap`. Adapted from nickaroot/t2-nvme-fix 0001 (INTMS/INTMC part only)
   - `0119` brcmfmac: match whole firmware capability names (Apple `hp2p` turned on P2P; backport of Asahi `1ec4ed7d219b`)
+  - macpro11 (`0120`-`0140`, on test):
+    - `0120` ACPI EC: discard a stale output byte before a command (`acpi.ec_obf_drain`)
+    - `0121` ACPI PM: disable PCIe WAKE# before S5 on MacPro7,1 (`acpi.s5_pcie_wake`); `0122` reverts `0103`
+    - `0123`-`0124` PCI PM: quirked Function recaptures its bus number after D3hot; Titan Ridge xHCI runtime PM
+    - `0125` spi-intel: no stale FDATA from the hardware sequencer; skip spi-nor when the flash returns no JEDEC ID (eSPI SAF)
+    - `0126` smu7: unsupported DisableEDCController is not an error (580X `edc leakage` message)
+    - `0127` x86/its: core ITS thunk pages mapped ROX, written with text_poke (W^X message; `its_rox_thunks=off`)
+    - `0128` usb core: peer ports by port number when the `_PLD` location is shared (`usbcore.ambiguous_location_by_portnum`)
+    - `0129` lpc_ich: drop Lewisburg (TCO is behind the SMBus function)
+    - `0130` sd: log the sense data and task that start the spin-up loop
+    - `0131`-`0133` apfs: select CRC32; ERR_PTR dereference in `apfs_read_spaceman()`; free partial ip bitmaps
+    - `0134` atlantic: GSO fields on hardware LRO skbs (`suspect GRO` message)
+    - `0135` audit: private ratelimit for the kauditd printk fallback
+    - `0136` thermal netlink: family available in all network namespaces (irqbalance `PrivateNetwork=yes`)
+    - `0137`-`0138` DCE calcs: no sclk voltage proxy on Polaris (580X at 4K60); `amdgpu.dcdebugmask=0x400000` restores it
+    - `0139` amdgpu: VBIOS image from every ACPI VFCT table
+    - `0140` amdgpu: resync PRT state in GMC v6/v7/v8 GART enable
 - Config (`kernel/config`), from the Fedora t2linux 7.3.3-310 config:
-  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro10`
+  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro11`
   - `X86_NATIVE_CPU=y`, `NR_CPUS=64`, Intel CPU support only
-  - Off: `SENSORS_APPLESMC`, `APFS_FS`, `MACSMC_WDT`, Xen, Hyper-V, TDX (guest and host), VMware/VirtualBox guests, AMD-CPU drivers, laptop-vendor platform drivers, `SND_SOC`
+  - Off: `SENSORS_APPLESMC`, `MACSMC_WDT`, Xen, Hyper-V, TDX (guest and host), VMware/VirtualBox guests, AMD-CPU drivers, laptop-vendor platform drivers, `SND_SOC`
   - Built in: `XFS_FS`, `AQTION` (AQC107), `NETCONSOLE`
   - Kept: all USB, Thunderbolt, PCI, storage, network, filesystem and GPU drivers (plug-in hardware)
   - `DRM_PANIC_SCREEN=kmsg`
-  - `SPI_INTEL_PCI` off (spi-nor JEDEC probe error, no usable flash)
+  - Modules (macpro11): `APFS_FS` (read-only unless `readwrite`), `SPI_INTEL_PCI` (with `0125`), `ACPI_EC_DEBUGFS`
   - S3 debug options: see `docs/s3-debug.md`
   - Debug (macpro9+): `DEBUG_ATOMIC_SLEEP`, `DETECT_HUNG_TASK`, `WQ_WATCHDOG`, `PRINTK_CALLER`, `LOG_BUF_SHIFT=21`, IOMMU/BT/IRQ debugfs, `BRCMDBG`, `NVME_VERBOSE_ERRORS`
-- Output: `kernel-7.3.8_macpro10-N.fc45.x86_64.rpm`
-- Status: macpro9 (0113-0116, debug config) is the only installed kernel (2026-12-10); macpro10 (0108 dropped, 0117-0119) is the next test build, not yet booted. Checks: `tools/bootcheck.sh`, `tools/hwtest.sh boot`. Results and USB-C port map in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming)
+- Output: `kernel-7.3.8_macpro11-N.fc45.x86_64.rpm`
+- Status: macpro11 (0120-0140) is the default and only installed kernel (2026-12-10). First boot: `tools/hwtest.sh boot` all pass; per-fix tests in progress. Checks: `tools/bootcheck.sh`, `tools/hwtest.sh boot`. Results and USB-C port map in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming)
 
 ```
 ./kernel/build.sh
-sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro10-*.rpm
+sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro11-*.rpm
 ```
 
 Check before rebooting: the kernel has `iommu=nopt` built in (`grep CONFIG_CMDLINE= /boot/config-*`) or the loader entry has it, the entry has no `iommu=pt`, and the initramfs contains what the root needs. The build uses `-march=native`: build on the machine that runs it.

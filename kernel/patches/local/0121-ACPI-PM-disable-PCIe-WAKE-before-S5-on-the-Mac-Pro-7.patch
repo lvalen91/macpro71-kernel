@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH 1/2] ACPI: PM: disable PCIe WAKE# before S5 on the Mac Pro 7,1
+
+The PM1 enable register has a PCIEXP_WAKE_DIS bit (ACPI 3.0, FADT
+PCI_EXPRESS_WAKE flag). While it is clear, a WAKE# assertion from a
+PCIe device may power the machine on from S5. Linux never writes the
+bit on x86, so the firmware value is used.
+
+On the Mac Pro 7,1 the FADT sets PCI_EXPRESS_WAKE, firmware leaves
+PCIEXP_WAKE_DIS clear (PM1_EN reads 0x0120), and every wake device in
+the DSDT/SSDTs has a _PRW deepest state of S3 or S4. The machine is
+reported to power on again after shutdown with a Thunderbolt device
+attached (t2linux/wiki#748). The same symptom on other Thunderbolt
+systems was traced to PCIe WAKE# (LP#2012846) and fixed by 5c62d5aab875
+("ACPICA: Events: Support fixed PCIe wake event"), reverted in
+8e41e0a57566 because it disabled PCIe WAKE# everywhere and broke
+wake-on-LAN from S5.
+
+PCIe WAKE# as the cause here is unconfirmed: the symptom has not been
+reproduced on this machine. #748 also reports that setting
+power/wakeup=disabled on the Titan Ridge functions stopped the
+power-on, although Linux does not read that setting on the S5 path.
+An EC wake source left armed by _PTS(5) is not ruled out. This is an
+experiment, switchable at runtime.
+
+Add acpi.s5_pcie_wake (-1 platform default, 0 disable, 1 leave alone)
+and a DMI entry for MacPro7,1. acpi_power_off() sets PCIEXP_WAKE_DIS
+just before S5 (power-off only, not restart), reads it back and warns
+if it did not stick. That runs after device_shutdown(), so its message
+reaches the local console only, not netconsole.
+
+At boot, when the FADT flag is set, log WAK_STS, PWRBTN_STS, RTC_STS,
+PCIEXP_WAKE_STS and PCIEXP_WAKE_DIS, so the wake source of a power-on
+and whether the bit survived S5 can be read from dmesg. If the DMI
+entry matched or the parameter was on the command line, clear
+PCIEXP_WAKE_DIS again whatever the parameter value, since it would
+also block PCIe wake from S3. Without either, runtime writes to the
+parameter are refused, because the next boot would not clear the bit.
+
+If the bit survives S5 it is still set when the next boot is another
+OS; the effect on macOS is untested.
+
+Link: https://github.com/t2linux/wiki/issues/748
+Link: https://bugs.launchpad.net/bugs/2012846
+Link: https://bugzilla.kernel.org/show_bug.cgi?id=217069
+---
+ drivers/acpi/sleep.c | 150 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 150 insertions(+)
+
+diff --git a/drivers/acpi/sleep.c b/drivers/acpi/sleep.c
+index 132a9df..ee247a1 100644
+--- a/drivers/acpi/sleep.c
++++ b/drivers/acpi/sleep.c
+@@ -95,6 +95,52 @@ bool acpi_sleep_state_supported(u8 sleep_state)
+ 			&& acpi_gbl_FADT.sleep_status.address));
+ }
+ 
++/*
++ * PCIe WAKE# in S5.  The PM1 enable register has a PCIEXP_WAKE_DIS bit
++ * (ACPI 3.0, FADT PCI_EXPRESS_WAKE flag).  While it is clear, a WAKE#
++ * assertion from a PCIe device may power the machine on from S5.  ACPICA
++ * never writes this bit, so it keeps whatever value firmware left.
++ *
++ * -1: platform default (disable on machines in acpisleep_dmi_table),
++ *  0: disable PCIe WAKE# before entering S5,
++ *  1: leave the firmware setting alone.
++ *
++ * The bit may survive S5, so the next boot clears it again, but only if
++ * the DMI entry matched or the parameter was on the command line.  Without
++ * either, runtime writes are refused, as the next boot would not undo them.
++ */
++static int s5_pcie_wake = -1;
++static bool s5_pcie_wake_quirk;		/* DMI entry matched */
++static bool s5_pcie_wake_cmdline;	/* parameter given at boot */
++static bool s5_pcie_wake_booted;	/* acpi_sleep_init() has run */
++
++static int s5_pcie_wake_set(const char *val, const struct kernel_param *kp)
++{
++	int v, ret;
++
++	ret = kstrtoint(val, 0, &v);
++	if (ret)
++		return ret;
++	if (v < -1 || v > 1)
++		return -EINVAL;
++
++	if (!s5_pcie_wake_booted)
++		s5_pcie_wake_cmdline = true;
++	else if (!s5_pcie_wake_quirk && !s5_pcie_wake_cmdline)
++		return -EPERM;
++
++	WRITE_ONCE(s5_pcie_wake, v);
++	return 0;
++}
++
++static const struct kernel_param_ops s5_pcie_wake_ops = {
++	.set = s5_pcie_wake_set,
++	.get = param_get_int,
++};
++module_param_cb(s5_pcie_wake, &s5_pcie_wake_ops, &s5_pcie_wake, 0644);
++MODULE_PARM_DESC(s5_pcie_wake,
++		 "PCIe WAKE# in S5: -1 platform default, 0 disable, 1 leave as set by firmware");
++
+ #ifdef CONFIG_ACPI_SLEEP
+ static u32 acpi_target_sleep_state = ACPI_STATE_S0;
+ 
+@@ -173,6 +219,12 @@ static int __init init_default_s3(const struct dmi_system_id *d)
+ 	return 0;
+ }
+ 
++static int __init init_s5_no_pcie_wake(const struct dmi_system_id *d)
++{
++	s5_pcie_wake_quirk = true;
++	return 0;
++}
++
+ static const struct dmi_system_id acpisleep_dmi_table[] __initconst = {
+ 	{
+ 	.callback = init_old_suspend_ordering,
+@@ -407,6 +459,22 @@ static const struct dmi_system_id acpisleep_dmi_table[] __initconst = {
+ 		DMI_MATCH(DMI_PRODUCT_NAME, "20GGA00L00"),
+ 		},
+ 	},
++	/*
++	 * Mac Pro 2019: every wake-capable device in the DSDT/SSDTs has a
++	 * _PRW deepest state of S3 or S4, yet firmware leaves PCIEXP_WAKE_DIS
++	 * clear.  It is reported to power on again after shutdown with a
++	 * Thunderbolt device attached (t2linux/wiki#748).  PCIe WAKE# as the
++	 * cause is unconfirmed; this entry is an experiment, see
++	 * acpi.s5_pcie_wake.
++	 */
++	{
++	.callback = init_s5_no_pcie_wake,
++	.ident = "Apple MacPro7,1",
++	.matches = {
++		DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++		DMI_MATCH(DMI_PRODUCT_NAME, "MacPro7,1"),
++		},
++	},
+ 	{},
+ };
+ 
+@@ -1091,10 +1159,91 @@ static int acpi_power_off_prepare(struct sys_off_data *data)
+ 	return NOTIFY_DONE;
+ }
+ 
++static bool acpi_s5_pcie_wake_supported(void)
++{
++	return !acpi_gbl_reduced_hardware &&
++	       (acpi_gbl_FADT.flags & ACPI_FADT_PCI_EXPRESS_WAKE);
++}
++
++static bool acpi_s5_pcie_wake_off(void)
++{
++	int val = READ_ONCE(s5_pcie_wake);
++
++	if (!acpi_s5_pcie_wake_supported())
++		return false;
++
++	if (val < 0)
++		return s5_pcie_wake_quirk;
++
++	return !val;
++}
++
++/*
++ * Runs after device_shutdown(), so these lines reach the local console
++ * only, not netconsole.
++ */
++static void acpi_s5_pcie_wake_setup(void)
++{
++	u32 dis = 0;
++
++	if (!acpi_s5_pcie_wake_off())
++		return;
++
++	if (ACPI_FAILURE(acpi_write_bit_register(ACPI_BITREG_PCIEXP_WAKE_DISABLE, 1))) {
++		pr_warn("Failed to write PCIEXP_WAKE_DIS for S5\n");
++		return;
++	}
++
++	if (ACPI_FAILURE(acpi_read_bit_register(ACPI_BITREG_PCIEXP_WAKE_DISABLE, &dis)))
++		pr_warn("Failed to read back PCIEXP_WAKE_DIS for S5\n");
++	else if (dis != 1)
++		pr_warn("PCIEXP_WAKE_DIS did not stick (reads %u), PCIe WAKE# still armed for S5\n",
++			dis);
++	else
++		pr_info("PCIe WAKE# disabled for S5\n");
++}
++
++/*
++ * Log the PM1 wake status bits left from the last sleep transition (cleared
++ * on S3/S4/S5 entry), so the source of an unexpected power-on can be read
++ * from dmesg.  Then undo acpi_s5_pcie_wake_setup(): PCIEXP_WAKE_DIS may
++ * survive S5 and would otherwise also block PCIe wake from S3.
++ */
++static void __init acpi_s5_pcie_wake_init(void)
++{
++	u32 wak, pwrbtn, rtc, pciexp, dis;
++
++	s5_pcie_wake_booted = true;
++
++	if (!acpi_s5_pcie_wake_supported())
++		return;
++
++	if (ACPI_FAILURE(acpi_read_bit_register(ACPI_BITREG_WAKE_STATUS, &wak)) ||
++	    ACPI_FAILURE(acpi_read_bit_register(ACPI_BITREG_POWER_BUTTON_STATUS, &pwrbtn)) ||
++	    ACPI_FAILURE(acpi_read_bit_register(ACPI_BITREG_RT_CLOCK_STATUS, &rtc)) ||
++	    ACPI_FAILURE(acpi_read_bit_register(ACPI_BITREG_PCIEXP_WAKE_STATUS, &pciexp)) ||
++	    ACPI_FAILURE(acpi_read_bit_register(ACPI_BITREG_PCIEXP_WAKE_DISABLE, &dis))) {
++		pr_warn("Failed to read PM1 wake status\n");
++		return;
++	}
++
++	pr_info("Boot PM1: WAK_STS=%u PWRBTN_STS=%u RTC_STS=%u PCIEXP_WAKE_STS=%u PCIEXP_WAKE_DIS=%u\n",
++		wak, pwrbtn, rtc, pciexp, dis);
++
++	if (!dis || (!s5_pcie_wake_quirk && !s5_pcie_wake_cmdline))
++		return;
++
++	if (ACPI_FAILURE(acpi_write_bit_register(ACPI_BITREG_PCIEXP_WAKE_DISABLE, 0)) ||
++	    ACPI_FAILURE(acpi_read_bit_register(ACPI_BITREG_PCIEXP_WAKE_DISABLE, &dis)) ||
++	    dis)
++		pr_warn("Failed to clear PCIEXP_WAKE_DIS, PCIe WAKE# stays disabled\n");
++}
++
+ static int acpi_power_off(struct sys_off_data *data)
+ {
+ 	/* acpi_sleep_prepare(ACPI_STATE_S5) should have already been called */
+ 	pr_debug("%s called\n", __func__);
++	acpi_s5_pcie_wake_setup();
+ 	local_irq_disable();
+ 	acpi_enter_sleep_state(ACPI_STATE_S5);
+ 	return NOTIFY_DONE;
+@@ -1107,6 +1256,7 @@ int __init acpi_sleep_init(void)
+ 	int i;
+ 
+ 	acpi_sleep_dmi_check();
++	acpi_s5_pcie_wake_init();
+ 
+ 	sleep_states[ACPI_STATE_S0] = 1;
+ 
+-- 
+2.56.1
+

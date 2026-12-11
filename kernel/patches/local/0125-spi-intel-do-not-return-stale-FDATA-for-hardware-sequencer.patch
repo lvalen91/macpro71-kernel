@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:00:00 +0000
+Subject: [PATCH] spi: intel: do not return stale FDATA for hardware
+ sequencer register reads
+
+The hardware sequencer has no status bit that says a register read cycle
+(RDID, RDSR, RDSFDP) actually transferred data. When the cycle completes
+without FCERR or AEL but the controller writes nothing to FDATA, the
+driver returns whatever the previous cycle left there.
+
+This happens on the Mac Pro 7,1 (C621 / Lewisburg PCH, BXT-type
+controller). The RDID cycle completes without FCERR or AEL, and spi-nor
+gets the FLCOMP and FLMAP0 words that intel_spi_read_desc() just read:
+
+  spi-nor spi0.0: unrecognized JEDEC id bytes: f4 00 9c 36 03 00
+
+(f4 00 9c 36 = FLCOMP 0x369c00f4, 8 MiB component; 03 00 = low half of
+FLMAP0, FCBA 0x30, one component.)
+
+HSFSTS_CTL reads 0x0000e880. Bit 7 is SAF_ACTIVE in coreboot's
+fast_spi_def.h, so the x86 firmware is most likely not on a SPI flash
+chip attached to the PCH but served by the Apple T2 over eSPI (slave
+attached flash sharing). The eSPI base specification defines only read,
+write and erase on the flash access channel, which would explain why
+RDID returns no data.
+
+Clear the FDATA registers before every hardware sequencer register read
+so a cycle that returns nothing reads as zeroes, and before creating the
+spi-nor device check that RDID returns a valid JEP106 manufacturer code.
+If it does not, keep the controller bound (its sysfs lock/protection
+attributes stay available), say why in one line, including the SAF
+state, and do not register a spi-nor device that can only fail.
+
+Not registering the device also skips spi-nor's SFDP generic-flash
+fallback in spi_nor_detect(). RDSFDP goes through the same hardware
+sequencer register read path, so a flash that returns no RDID data is
+not expected to return an SFDP signature either. The skip could be
+limited further to controllers with SAF_ACTIVE set.
+
+The software sequencer path is unchanged: it sends the real opcode on
+the bus.
+
+---
+ drivers/spi/spi-intel.c |   83 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/spi/spi-intel.c b/drivers/spi/spi-intel.c
+--- a/drivers/spi/spi-intel.c
++++ b/drivers/spi/spi-intel.c
+@@ -41,6 +41,8 @@
+ #define HSFSTS_CTL_FGO			BIT(16)
+ #define HSFSTS_CTL_FLOCKDN		BIT(15)
+ #define HSFSTS_CTL_FDV			BIT(14)
++/* eSPI slave attached flash sharing active, on PCHs that support SAF */
++#define HSFSTS_CTL_SAF_ACTIVE		BIT(7)
+ #define HSFSTS_CTL_SCIP			BIT(5)
+ #define HSFSTS_CTL_AEL			BIT(2)
+ #define HSFSTS_CTL_FCERR		BIT(1)
+@@ -295,6 +297,19 @@
+ 	return 0;
+ }
+ 
++/*
++ * Clears the FDATA registers that a register read of @size bytes will
++ * return. The hardware sequencer does not tell whether a cycle actually
++ * transferred data, and FDATA keeps the contents of the previous cycle.
++ */
++static void intel_spi_clear_block(struct intel_spi *ispi, size_t size)
++{
++	int i;
++
++	for (i = 0; i < DIV_ROUND_UP(size, 4); i++)
++		writel(0, ispi->base + FDATA(i));
++}
++
+ /* Writes max INTEL_SPI_FIFO_SZ bytes to the device fifo */
+ static int intel_spi_write_block(struct intel_spi *ispi, const void *buf,
+ 				 size_t size)
+@@ -473,13 +488,22 @@
+ 	u8 opcode = op->cmd.opcode;
+ 	int ret;
+ 
++	if (nbytes > INTEL_SPI_FIFO_SZ)
++		return -EINVAL;
++
+ 	writel(addr, ispi->base + FADDR);
+ 
+-	if (ispi->swseq_reg)
++	if (ispi->swseq_reg) {
+ 		ret = intel_spi_sw_cycle(ispi, opcode, nbytes,
+ 					 OPTYPE_READ_NO_ADDR);
+-	else
++	} else {
++		/*
++		 * Do not hand stale FDATA contents to the caller if the
++		 * cycle completes without returning data.
++		 */
++		intel_spi_clear_block(ispi, nbytes);
+ 		ret = intel_spi_hw_cycle(ispi, iop, nbytes);
++	}
+ 
+ 	if (ret)
+ 		return ret;
+@@ -1372,6 +1396,58 @@
+ 	return 0;
+ }
+ 
++/*
++ * Checks that the hardware sequencer returns a JEDEC ID for the first
++ * flash component. When the flash is not on the controller's own SPI bus
++ * (for example eSPI slave attached flash sharing, where the eSPI slave
++ * owns the flash and the eSPI flash channel carries only read, write and
++ * erase), the RDID cycle completes without error but no ID is returned.
++ * spi-nor cannot identify such a flash, so do not create a device for it.
++ */
++static bool intel_spi_hw_id_available(struct intel_spi *ispi)
++{
++	struct spi_mem_op op =
++		SPI_MEM_OP(SPI_MEM_OP_CMD(SPINOR_OP_RDID, 1),
++			   SPI_MEM_OP_NO_ADDR,
++			   SPI_MEM_OP_NO_DUMMY,
++			   SPI_MEM_OP_DATA_IN(0, NULL, 1));
++	const struct intel_spi_mem_op *iop;
++	u8 id[3];
++	u32 val;
++	int ret;
++
++	/* The software sequencer sends the real opcode to the flash */
++	if (ispi->swseq_reg)
++		return true;
++
++	iop = intel_spi_match_mem_op(ispi, &op);
++	if (!iop)
++		return true;
++
++	op.data.buf.in = id;
++	op.data.nbytes = sizeof(id);
++
++	ret = intel_spi_read_reg(ispi, NULL, iop, &op);
++	if (ret) {
++		/* Leave the error reporting to spi-nor */
++		return true;
++	}
++
++	dev_dbg(ispi->dev, "RDID %*ph\n", (int)sizeof(id), id);
++
++	/* 0x00 and 0xff are not valid JEP106 manufacturer codes */
++	if ((!id[0] && !id[1] && !id[2]) ||
++	    (id[0] == 0xff && id[1] == 0xff && id[2] == 0xff)) {
++		val = readl(ispi->base + HSFSTS_CTL);
++		dev_info(ispi->dev,
++			 "flash returns no JEDEC ID through the hardware sequencer (HSFSTS_CTL %#010x, eSPI SAF %s), not registering spi-nor\n",
++			 val, val & HSFSTS_CTL_SAF_ACTIVE ? "active" : "inactive");
++		return false;
++	}
++
++	return true;
++}
++
+ static int intel_spi_populate_chip(struct intel_spi *ispi)
+ {
+ 	struct flash_platform_data *pdata;
+@@ -1383,6 +1459,9 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (!intel_spi_hw_id_available(ispi))
++		return 0;
++
+ 	pdata = devm_kzalloc(ispi->dev, sizeof(*pdata), GFP_KERNEL);
+ 	if (!pdata)
+ 		return -ENOMEM;
+-- 
+2.47.0
+

@@ -1,0 +1,87 @@
+From 580057c1739f2ba01d8063834bf64a7c8fe76b63 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH 2/2] PCI: Make Titan Ridge xHCI runtime PM work on the Apple
+ Mac Pro 7,1
+
+The Titan Ridge xHCI (8086:15ec) has No_Soft_Reset clear. On runtime
+resume its Titan Ridge Downstream Port (15ea) logged LTR (0x34000000
+0x00000010) and PM_PME (0x30000000 0x00000018) Messages with Requester
+ID 0000, as uncorrectable ACSViol + UnsupReq, and AER reported "device
+recovery failed" because xhci-pci has no error handlers. That the xHCI
+resets on D3hot->D0 and sends these before its next Configuration Write
+is inferred from the Requester ID; it has not been observed. The Port has
+ACS SV enabled and LTR processing disabled (the Root Port has no LTR).
+Set bus_capture_quirk so pci_power_up() holds the Port settings across
+the transition.
+
+Linux also has no working wake path from these functions in D3 here.
+On Apple hosts negotiate_os_control() never takes native PME control,
+so pcie_pme is not used (RootCtl PMEIntEna-). The firmware _PRW for the
+xHCI names GPE 0x6D, whose _L6D only notifies the PCH xHCI, and the
+Thunderbolt GPE handlers _E28-_E2D only notify the NHI. PME polling
+remains, and pci_pme_list_scan() skips a device whose parent bridge is
+not in D0 and a device whose current_state is D3cold. With no _S0W and
+D3cold allowed, Linux records the xHCI as D3cold, although no power is
+removed, and the Downstream Port follows it into D3hot. Polling then
+stops, and a USB device plugged in later is not seen until something
+else resumes the controller. Disable D3cold for the xHCI;
+pci_bridge_d3_update() then keeps the Downstream Port in D0 and the xHCI
+uses D3hot, where PME polling reaches it.
+
+Limited to MacPro7,1 by DMI.
+
+---
+ drivers/pci/quirks.c | 36 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/drivers/pci/quirks.c b/drivers/pci/quirks.c
+index 8a14a2e..e9176ea 100644
+--- a/drivers/pci/quirks.c
++++ b/drivers/pci/quirks.c
+@@ -6439,6 +6439,42 @@ DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_XILINX, 0x5021, of_pci_make_dev_node);
+ DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_REDHAT, 0x0005, of_pci_make_dev_node);
+ DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_EFAR, 0x9660, of_pci_make_dev_node);
+ 
++/*
++ * Apple Mac Pro 7,1, Titan Ridge xHCI (15ec), runtime PM.
++ *
++ * The function has No_Soft_Reset clear, so a D3hot->D0 transition resets it
++ * and it is expected to forget its captured Bus Number.  The Titan Ridge
++ * Downstream Port above it has logged LTR and PM_PME Messages with Requester
++ * ID 0000 on runtime resume, presumably sent before the next Configuration
++ * Write (inferred from the Requester ID, not observed).  The Ports above have
++ * ACS Source Validation enabled (ACSViol) and the Titan Ridge Downstream Port
++ * has LTR processing disabled (UnsupReq).  Let pci_power_up() hold those Port
++ * settings across the transition.
++ *
++ * Linux has no wake signal from these functions in D3 on this machine:
++ * Apple hosts do not grant native PME (negotiate_os_control()), the
++ * firmware's _PRW GPE (0x6D) handler only notifies the PCH xHCI, and the
++ * Thunderbolt GPE handlers (_E28-_E2D) only notify the NHI.  PME polling
++ * is the remaining path.  pci_pme_list_scan() skips a device whose parent
++ * bridge is not in D0, and a device whose current_state is D3cold.  The
++ * firmware has no _S0W here, so with D3cold allowed Linux records the xHCI
++ * as D3cold, although no power is removed, and lets the Downstream Port
++ * follow it into D3hot.  Forbid D3cold: the xHCI then uses D3hot and the
++ * Downstream Port stays in D0, so polling reaches the xHCI.
++ */
++static void quirk_macpro71_titan_ridge_xhci_pm(struct pci_dev *dev)
++{
++	if (!dmi_match(DMI_SYS_VENDOR, "Apple Inc.") ||
++	    !dmi_match(DMI_PRODUCT_NAME, "MacPro7,1"))
++		return;
++
++	dev->bus_capture_quirk = 1;
++	pci_d3cold_disable(dev);
++	pci_info(dev, "Titan Ridge xHCI: bus number recapture after D3hot, D3cold disabled\n");
++}
++DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_INTEL, 0x15ec,
++			quirk_macpro71_titan_ridge_xhci_pm);
++
+ /*
+  * Devices known to require a longer delay before first config space access
+  * after reset recovery or resume from D3cold:
+-- 
+2.56.1
+

@@ -1,0 +1,110 @@
+From c4eb95a393641ff48829057a581825105996e089 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Subject: [PATCH] apfs: free partially read ip bitmaps on
+ apfs_allocate_spaceman() failure
+
+If apfs_read_ip_bitmaps() fails after reading one or more bitmap blocks
+in a multiblock internal pool, apfs_allocate_spaceman() only freed the
+spaceman struct itself and leaked the already-allocated bitmap blocks.
+
+Factor out apfs_free_spaceman() and use it in both the
+apfs_allocate_spaceman() error path and apfs_free_main_super().
+
+Backport of linux-apfs-rw commit e9bd164 (upstream author: Jesse Zhu) to the
+in-tree copy carried by t2 patch 8001. Paths rewritten to fs/apfs/.
+
+Read-write mounts only: apfs_read_spaceman() returns early on SB_RDONLY.
+Optional, not compile-tested. Depends on the previous patch (context).
+Drop when 8001 is refreshed past linux-apfs-rw e9bd164.
+
+---
+ fs/apfs/apfs.h     |  1 +
+ fs/apfs/spaceman.c | 22 ++++++++++++++++++++--
+ fs/apfs/super.c    | 12 +-----------
+ 3 files changed, 22 insertions(+), 13 deletions(-)
+
+diff --git a/fs/apfs/apfs.h b/fs/apfs/apfs.h
+index f1cf5f9..a2a26f7 100644
+--- a/fs/apfs/apfs.h
++++ b/fs/apfs/apfs.h
+@@ -1158,6 +1158,7 @@ extern int apfs_switch_to_snapshot(struct super_block *sb);
+ 
+ /* spaceman.c */
+ extern int apfs_read_spaceman(struct super_block *sb);
++extern void apfs_free_spaceman(struct apfs_nxsb_info *nxi);
+ extern int apfs_free_queue_insert_nocache(struct super_block *sb, u64 bno, u64 count);
+ extern int apfs_free_queue_insert(struct super_block *sb, u64 bno, u64 count);
+ extern int apfs_spaceman_allocate_block(struct super_block *sb, u64 *bno, bool backwards);
+diff --git a/fs/apfs/spaceman.c b/fs/apfs/spaceman.c
+index d60576b..0ad53d9 100644
+--- a/fs/apfs/spaceman.c
++++ b/fs/apfs/spaceman.c
+@@ -657,6 +657,25 @@ fail:
+ 	return err;
+ }
+ 
++/**
++ * apfs_free_spaceman - Free the in-memory spaceman and its ip bitmaps
++ * @nxi: container superblock info
++ */
++void apfs_free_spaceman(struct apfs_nxsb_info *nxi)
++{
++	struct apfs_spaceman *sm = nxi->nx_spaceman;
++	u32 bmap_idx;
++
++	if (!sm)
++		return;
++	for (bmap_idx = 0; bmap_idx < sm->sm_ip_bmaps_count; ++bmap_idx) {
++		kfree(sm->sm_ip_bmaps[bmap_idx].block);
++		sm->sm_ip_bmaps[bmap_idx].block = NULL;
++	}
++	kfree(sm);
++	nxi->nx_spaceman = NULL;
++}
++
+ /**
+  * apfs_allocate_spaceman - Allocate an in-memory spaceman struct, if needed
+  * @sb:		superblock structure
+@@ -710,8 +729,7 @@ static struct apfs_spaceman *apfs_allocate_spaceman(struct super_block *sb, stru
+ 	err = apfs_read_ip_bitmaps(sb);
+ 	if (err) {
+ 		apfs_err(sb, "failed to read the ip bitmaps");
+-		kfree(spaceman);
+-		nxi->nx_spaceman = spaceman = NULL;
++		apfs_free_spaceman(nxi);
+ 		return ERR_PTR(err);
+ 	}
+ 
+diff --git a/fs/apfs/super.c b/fs/apfs/super.c
+index fff1258..57b550c 100644
+--- a/fs/apfs/super.c
++++ b/fs/apfs/super.c
+@@ -471,8 +471,6 @@ static inline void apfs_free_main_super(struct apfs_sb_info *sbi)
+ {
+ 	struct apfs_nxsb_info *nxi = sbi->s_nxi;
+ 	struct apfs_ephemeral_object_info *eph_list = NULL;
+-	struct apfs_spaceman *sm = NULL;
+-	u32 bmap_idx;
+ 	int i;
+ 
+ 	if (!nxi)
+@@ -505,15 +503,7 @@ static inline void apfs_free_main_super(struct apfs_sb_info *sbi)
+ 	nxi->nx_tier2_info = NULL;
+ 
+ 	list_del(&nxi->nx_list);
+-	sm = nxi->nx_spaceman;
+-	if (sm) {
+-		for (bmap_idx = 0; bmap_idx < sm->sm_ip_bmaps_count; ++bmap_idx) {
+-			kfree(sm->sm_ip_bmaps[bmap_idx].block);
+-			sm->sm_ip_bmaps[bmap_idx].block = NULL;
+-		}
+-		kfree(sm);
+-		nxi->nx_spaceman = sm = NULL;
+-	}
++	apfs_free_spaceman(nxi);
+ 	kfree(nxi);
+ out:
+ 	sbi->s_nxi = NULL;
+-- 
+2.56.1
+

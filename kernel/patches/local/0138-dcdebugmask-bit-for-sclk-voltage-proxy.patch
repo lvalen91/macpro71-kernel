@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:00:00 -0900
+Subject: [PATCH 2/2] drm/amd/display: add dcdebugmask bit to restore the DCE
+ 11.2 sclk voltage proxy
+
+Local test-bed switch for the previous patch. Booting with
+amdgpu.dcdebugmask=0x400000 makes bw_calcs() raise the engine clock
+floor again as a proxy for the display clock voltage, so both
+behaviours can be compared on the same kernel without a rebuild.
+
+Not meant for upstream.
+
+---
+ drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c | 3 +++
+ drivers/gpu/drm/amd/display/dc/basics/dce_calcs.c | 3 ++-
+ drivers/gpu/drm/amd/display/dc/dc.h               | 1 +
+ drivers/gpu/drm/amd/include/amd_shared.h          | 8 ++++++++
+ 4 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 8fbaee6..335e09d 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -677,6 +677,9 @@ static int amdgpu_dm_init(struct amdgpu_device *adev)
+ 	if (amdgpu_dc_debug_mask & DC_SKIP_DETECTION_LT)
+ 		adev->dm.dc->debug.skip_detection_link_training = true;
+ 
++	if (amdgpu_dc_debug_mask & DC_BW_CALCS_SCLK_AS_DISPCLK_VOLTAGE)
++		adev->dm.dc->debug.bw_calcs_sclk_as_dispclk_voltage = true;
++
+ 	adev->dm.dc->debug.visual_confirm = amdgpu_dc_visual_confirm;
+ 
+ 	/* TODO: Remove after DP2 receiver gets proper support of Cable ID feature */
+diff --git a/drivers/gpu/drm/amd/display/dc/basics/dce_calcs.c b/drivers/gpu/drm/amd/display/dc/basics/dce_calcs.c
+index 094bd41..31011b9 100644
+--- a/drivers/gpu/drm/amd/display/dc/basics/dce_calcs.c
++++ b/drivers/gpu/drm/amd/display/dc/basics/dce_calcs.c
+@@ -3076,7 +3076,8 @@ bool bw_calcs(struct dc_context *ctx,
+ 		return false;
+ 
+ 	populate_initial_data(pipe, pipe_count, data);
+-	data->dispclk_voltage_set_by_smu = dceip->dispclk_voltage_set_by_smu;
++	data->dispclk_voltage_set_by_smu = dceip->dispclk_voltage_set_by_smu &&
++		!ctx->dc->debug.bw_calcs_sclk_as_dispclk_voltage;
+ 
+ 	if (ctx->dc->config.multi_mon_pp_mclk_switch)
+ 		calcs_output->all_displays_in_sync = all_displays_in_sync(pipe, pipe_count);
+diff --git a/drivers/gpu/drm/amd/display/dc/dc.h b/drivers/gpu/drm/amd/display/dc/dc.h
+index 0227075..c03c0a0 100644
+--- a/drivers/gpu/drm/amd/display/dc/dc.h
++++ b/drivers/gpu/drm/amd/display/dc/dc.h
+@@ -1086,6 +1086,7 @@ struct dc_debug_options {
+ 	bool clock_trace;
+ 	bool validation_trace;
+ 	bool bandwidth_calcs_trace;
++	bool bw_calcs_sclk_as_dispclk_voltage;
+ 	int max_downscale_src_width;
+ 
+ 	/* stutter efficiency related */
+diff --git a/drivers/gpu/drm/amd/include/amd_shared.h b/drivers/gpu/drm/amd/include/amd_shared.h
+index 6d0c74e..545bd6c 100644
+--- a/drivers/gpu/drm/amd/include/amd_shared.h
++++ b/drivers/gpu/drm/amd/include/amd_shared.h
+@@ -416,6 +416,14 @@ enum DC_DEBUG_MASK {
+ 	 * @DC_SKIP_DETECTION_LT: (0x200000) If set, skip detection link training
+ 	 */
+ 	DC_SKIP_DETECTION_LT = 0x200000,
++
++	/**
++	 * @DC_BW_CALCS_SCLK_AS_DISPCLK_VOLTAGE: (0x400000) If set, DCE 11.2
++	 * bandwidth calcs keep raising the engine clock floor as a proxy for
++	 * the display clock voltage, as before the SMU display clock voltage
++	 * request existed.
++	 */
++	DC_BW_CALCS_SCLK_AS_DISPCLK_VOLTAGE = 0x400000,
+ };
+ 
+ enum amd_dpm_forced_level;

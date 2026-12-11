@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Subject: [PATCH] x86/its: map core ITS thunk pages ROX, write thunks with text_poke
+
+Booting a kernel with the ITS mitigation active (dynamic thunks) prints
+
+  CPA detected W^X violation: 8000000000000123 -> 0000000000000123 range: 0xffffffffc0200000 - 0xffffffffc0200fff PFN 101800
+
+from apply_retpolines() -> patch_retpoline() -> emit_its_trampoline() ->
+its_allocate_thunk() -> its_alloc() -> set_memory_x().
+
+its_alloc() gets the page from execmem_alloc_rw() (RW+NX) and, for the
+core kernel, calls set_memory_x() on it so the page is RW+X. That is
+needed because call sites patched to a thunk are live as soon as
+text_poke_early() writes them (interrupts are already enabled when
+alternative_instructions() runs), while later thunks are still written
+into the same page with plain stores. The page only becomes ROX in
+its_fini_core(). Commit ea6fd393cb9e ("x86/mm/pat: Use pr_warn() for
+early W^X warnings") lowered the report to pr_warn_once() but kept the
+transient RW+X mapping.
+
+Remove the RW+X window instead: fill the page with INT3 while it is
+still RW+NX, make it ROX with set_memory_rox() right away, and write each
+thunk into the unused part of the page with text_poke_copy(). The poking
+mm (poking_init()) is set up and after_bootmem is set before
+arch_cpu_finalize_init() calls alternative_instructions(), and
+text_mutex is not held on the core path. Module ITS pages are not
+executable until its_fini_mod() and keep using memcpy().
+
+Cost: one text_poke_copy() per patched call site, not per register.
+On an x86_64 build with 13737 .retpoline_sites, about 6900 sites need
+a thunk: about 6900 pokes across about 12 pages at boot. Estimated
+10-30 ms, not measured.
+
+If set_memory_rox() fails, a warning is printed and the old RW+X path
+is used for that page. "its_rox_thunks=off" selects the old path for all
+pages; it exists for A/B testing and as a recovery switch, and is meant
+to be dropped before submission.
+
+Fixes: a82b26451de1 ("x86/its: explicitly manage permissions for ITS pages")
+Link: https://lore.kernel.org/all/20260905044253.GA3816371@ax162
+---
+ arch/x86/kernel/alternative.c | 57 ++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 53 insertions(+), 4 deletions(-)
+
+diff --git a/arch/x86/kernel/alternative.c b/arch/x86/kernel/alternative.c
+index efbc11f..8f0a15c 100644
+--- a/arch/x86/kernel/alternative.c
++++ b/arch/x86/kernel/alternative.c
+@@ -113,6 +113,22 @@ static void *its_page;
+ static unsigned int its_offset;
+ struct its_array its_pages;
+ 
++/*
++ * Core kernel ITS pages are made ROX as soon as they are allocated and the
++ * thunks are written with text_poke_copy(), so no mapping is ever writable
++ * and executable at the same time. its_page_rox tells its_init_thunk() how
++ * to write into the current page. "its_rox_thunks=off" restores the old
++ * RW+X-until-its_fini_core() behaviour.
++ */
++static bool its_page_rox;
++static bool its_rox_thunks __ro_after_init = true;
++
++static int __init its_rox_thunks_setup(char *str)
++{
++	return kstrtobool(str, &its_rox_thunks);
++}
++early_param("its_rox_thunks", its_rox_thunks_setup);
++
+ static void *__its_alloc(struct its_array *pages)
+ {
+ 	void *page __free(execmem) = execmem_alloc_rw(EXECMEM_MODULE_TEXT, PAGE_SIZE);
+@@ -133,7 +149,7 @@ static void *__its_alloc(struct its_array *pages)
+ /* Initialize a thunk with the "jmp *reg; int3" instructions. */
+ static void *its_init_thunk(void *thunk, int reg)
+ {
+-	u8 *bytes = thunk;
++	u8 bytes[8];
+ 	int offset = 0;
+ 	int i = 0;
+ 
+@@ -161,6 +177,15 @@ static void *its_init_thunk(void *thunk, int reg)
+ 	bytes[i++] = 0xe0 + reg; /* JMP *reg */
+ 	bytes[i++] = 0xcc;
+ 
++	/*
++	 * A ROX core page may already hold thunks that patched call sites
++	 * jump to; write into its unused part through the poking mm.
++	 */
++	if (its_page_rox)
++		text_poke_copy(thunk, bytes, i);
++	else
++		memcpy(thunk, bytes, i);
++
+ 	return thunk + offset;
+ }
+ 
+@@ -232,8 +257,33 @@ static void *its_alloc(void)
+ 	if (!page)
+ 		return NULL;
+ 
+-	if (pages == &its_pages)
+-		set_memory_x((unsigned long)page, 1);
++	/* The page is RW+NX here: fill it before it can become executable. */
++	memset(page, INT3_INSN_OPCODE, PAGE_SIZE);
++	its_page_rox = false;
++
++	if (pages == &its_pages) {
++		unsigned long addr = (unsigned long)page;
++
++		/*
++		 * Call sites patched to this page run as soon as they are
++		 * written (interrupts are enabled), so the page must be
++		 * executable before the first thunk in it is used. Make it
++		 * ROX now instead of RW+X until its_fini_core().
++		 */
++		if (its_rox_thunks) {
++			int ret = set_memory_rox(addr, 1);
++
++			if (!ret) {
++				its_page_rox = true;
++				return page;
++			}
++			pr_warn("ITS: cannot map thunk page ROX (%d), page is RW+X until its_fini_core()\n",
++				ret);
++			/* memcpy() needs RW, which a failed CPA may have cleared. */
++			set_memory_rw(addr, 1);
++		}
++		set_memory_x(addr, 1);
++	}
+ 
+ 	return page;
+ }
+@@ -260,7 +310,6 @@ static void *its_allocate_thunk(int reg)
+ 			pr_err("ITS page allocation failed\n");
+ 			return NULL;
+ 		}
+-		memset(its_page, INT3_INSN_OPCODE, PAGE_SIZE);
+ 		its_offset = 32;
+ 	}
+ 
+-- 
+2.47.0

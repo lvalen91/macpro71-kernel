@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:00:00 -0900
+Subject: [PATCH] audit: use a private ratelimit for the kauditd printk
+ fallback
+
+kauditd_printk_skb() echoes audit records to the kernel log when they
+cannot be sent to auditd.  It is gated by printk_ratelimit(), whose state
+is shared with every other printk_ratelimit() caller and whose "N
+callbacks suppressed" summary is printed only on the first call after the
+interval has expired.
+
+On a Fedora system with auditd, the 43 records generated between SELinux
+enforcement and auditd connecting exhaust the burst of 10, and the
+remaining 33 are reported as
+
+  kauditd_printk_skb: 33 callbacks suppressed
+
+only when the fallback is used again, after auditd exits at shutdown,
+about 45 minutes later and next to unrelated records.  The count can also
+include misses of other printk_ratelimit() users.
+
+Give the fallback its own ratelimit_state.  Interval and burst are still
+taken from printk_ratelimit_state, so kernel.printk_ratelimit and
+kernel.printk_ratelimit_burst keep applying.  Mark it
+RATELIMIT_MSG_ON_RELEASE and report the missed count at warning level,
+like the summary it replaces:
+ - in auditd_set(), as the fallback may not run again while auditd is
+   connected;
+ - before the next record the fallback prints.
+
+The budget is no longer shared with other printk_ratelimit() users, so
+neither side can use up the other's.  Records are still sent to multicast
+listeners and the hold/retry queues as before; records dropped from the
+hold path (audit_default off) are still lost.  This fixes the accounting
+of the printk fallback only.
+
+---
+ kernel/audit.c | 49 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/audit.c b/kernel/audit.c
+index 9412af9..73324d7 100644
+--- a/kernel/audit.c
++++ b/kernel/audit.c
+@@ -48,6 +48,7 @@
+ #include <linux/mutex.h>
+ #include <linux/gfp.h>
+ #include <linux/pid.h>
++#include <linux/ratelimit.h>
+ 
+ #include <linux/audit.h>
+ 
+@@ -524,6 +525,41 @@ static void auditd_conn_free(struct rcu_head *rcu)
+ 	kfree(ac);
+ }
+ 
++/*
++ * Rate limit for the printk fallback in kauditd_printk_skb().  It used to be
++ * the global printk_ratelimit() state, which is shared with unrelated callers
++ * and reports its missed count only on the first call after the interval has
++ * expired.  Keep a private state so the count is reported explicitly, see
++ * kauditd_printk_report_missed().
++ */
++static struct ratelimit_state kauditd_printk_rs =
++	RATELIMIT_STATE_INIT_FLAGS(kauditd_printk_rs, DEFAULT_RATELIMIT_INTERVAL,
++				   DEFAULT_RATELIMIT_BURST,
++				   RATELIMIT_MSG_ON_RELEASE);
++
++static bool kauditd_printk_ratelimit(void)
++{
++#ifdef CONFIG_PRINTK
++	/* keep following kernel.printk_ratelimit and printk_ratelimit_burst */
++	WRITE_ONCE(kauditd_printk_rs.interval,
++		   READ_ONCE(printk_ratelimit_state.interval));
++	WRITE_ONCE(kauditd_printk_rs.burst,
++		   READ_ONCE(printk_ratelimit_state.burst));
++	return __ratelimit(&kauditd_printk_rs);
++#else
++	return false;
++#endif
++}
++
++static void kauditd_printk_report_missed(void)
++{
++	int missed = ratelimit_state_reset_miss(&kauditd_printk_rs);
++
++	if (missed)
++		pr_warn("printk fallback: %d records rate limited since the last report\n",
++			missed);
++}
++
+ /**
+  * auditd_set - Set/Reset the auditd connection state
+  * @pid: auditd PID
+@@ -569,6 +605,12 @@ static int auditd_set(struct pid *pid, u32 portid, struct net *net,
+ 	if (ac_old)
+ 		call_rcu(&ac_old->rcu, auditd_conn_free);
+ 
++	/*
++	 * The printk fallback may not run again until auditd goes away, so
++	 * report the records it has rate limited so far now.
++	 */
++	kauditd_printk_report_missed();
++
+ 	return 0;
+ }
+ 
+@@ -584,8 +626,11 @@ static void kauditd_printk_skb(struct sk_buff *skb)
+ 	struct nlmsghdr *nlh = nlmsg_hdr(skb);
+ 	char *data = nlmsg_data(nlh);
+ 
+-	if (nlh->nlmsg_type != AUDIT_EOE && printk_ratelimit())
+-		pr_notice("type=%d %s\n", nlh->nlmsg_type, data);
++	if (nlh->nlmsg_type == AUDIT_EOE || !kauditd_printk_ratelimit())
++		return;
++
++	kauditd_printk_report_missed();
++	pr_notice("type=%d %s\n", nlh->nlmsg_type, data);
+ }
+ 
+ /**
+-- 
+2.56.1
+

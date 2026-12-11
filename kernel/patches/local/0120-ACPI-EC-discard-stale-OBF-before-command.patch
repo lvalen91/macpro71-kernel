@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:30:00 -0900
+Subject: [PATCH] ACPI: EC: discard a stale output byte before writing the
+ command
+
+When a transaction step does not finish within ec_delay, ec_poll()
+calls start_transaction(), which only resets wi/ri/flags, and
+advance_transaction() writes the command byte again as soon as IBF is
+clear. It never looks at OBF. Since commit 28fe5c825f8e ("ACPI / EC:
+Restart transaction even when the IBF flag set") the restart also
+happens while the EC is still working on the abandoned command. When
+the EC later posts the reply to that command, the byte sits in the
+output buffer while the driver writes the new command; the first data
+read of the new transaction returns the old byte and the real reply
+stays queued. The same happens to the next transaction when the last
+restart gives up with -ETIME and the reply arrives afterwards. Every
+later read is then one byte behind until the buffer is read out of
+step.
+
+Seen on the Apple Mac Pro 7,1 (EC emulated by the T2 behind eSPI)
+with an EC dyndbg trace during early boot noirq polling:
+
+  EC_DATA(W) = 0x6a      (RD_EC address)
+  controller reset, restart transaction
+  EC_SC(R) = 0x01        (IBF=0 OBF=1: reply to the abandoned RD_EC)
+  EC_SC(W) = 0x80        (new RD_EC written over the full buffer)
+  EC_SC(R) = 0x0b        (IBF=1 OBF=1 for >600 status reads)
+  ...
+  EC_DATA(R) = 0x00      (RD_EC returns the old byte)
+  BE_EC acks 0x00 / 0xf5 (expected 0x90), RD_EC returns 0x90
+
+Before the command byte is written nothing in the output buffer can
+belong to the current transaction (the ACPI EC commands RD_EC, WR_EC,
+BE_EC, BD_EC and QR_EC all produce output only after the command).
+Read such a byte out, report it, and evaluate the status again on the
+next step. Reading EC_DATA is allowed whenever OBF is set, so the
+drain does not wait for IBF to clear.
+
+Not covered: a stale reply that arrives after the command byte is
+written but before a following data byte. Not seen in the trace.
+
+acpi.ec_obf_drain=0 restores the old behaviour for an A/B test.
+
+---
+ drivers/acpi/ec.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/drivers/acpi/ec.c b/drivers/acpi/ec.c
+index 1f251d6..2dd1ccc 100644
+--- a/drivers/acpi/ec.c
++++ b/drivers/acpi/ec.c
+@@ -140,6 +140,10 @@ static int ec_noirq_guard __read_mostly = -1;
+ module_param(ec_noirq_guard, int, 0444);
+ MODULE_PARM_DESC(ec_noirq_guard, "Guard time(us) between EC accesses while interrupts are blocked (0: none, -1: platform default)");
+ 
++static bool ec_obf_drain __read_mostly = true;
++module_param(ec_obf_drain, bool, 0644);
++MODULE_PARM_DESC(ec_obf_drain, "Discard a stale EC output byte before writing a command (0: upstream behaviour)");
++
+ static bool ec_no_wakeup __read_mostly;
+ module_param(ec_no_wakeup, bool, 0644);
+ MODULE_PARM_DESC(ec_no_wakeup, "Do not wake up from suspend-to-idle");
+@@ -704,6 +708,20 @@ static void advance_transaction(struct acpi_ec *ec, bool interrupt)
+ 			ec_transaction_transition(ec, ACPI_EC_COMMAND_COMPLETE);
+ 			wakeup = true;
+ 		}
++	} else if (ec_obf_drain && (status & ACPI_EC_FLAG_OBF)) {
++		/*
++		 * The command has not been written yet, so nothing in the
++		 * output buffer belongs to this transaction: it is the reply
++		 * to a transaction that timed out or was restarted by
++		 * ec_poll().  Writing the command now would make the next
++		 * data read return that old byte.  Read it out (allowed
++		 * whenever OBF is set, even with IBF set) and look at the
++		 * status again on the next step.
++		 */
++		u8 stale = acpi_ec_read_data(ec);
++
++		pr_warn_ratelimited("discarded stale output byte 0x%02x before command 0x%02x\n",
++				    stale, t->command);
+ 	} else if (!(status & ACPI_EC_FLAG_IBF)) {
+ 		acpi_ec_write_cmd(ec, t->command);
+ 		ec_transaction_transition(ec, ACPI_EC_COMMAND_POLL);
+-- 
+2.56.1
+
