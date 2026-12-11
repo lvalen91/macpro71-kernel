@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0000
+Subject: [PATCH] drm/amd/display: return early when the idle optimization
+ state did not change
+
+dc_allow_idle_optimizations_internal() returns early when the request
+equals dc->idle_optimizations_allowed, but that flag is only updated
+when hwss.apply_idle_power_optimizations() exists and succeeds. DCE
+sequencers (e.g. DCE 11.2, Polaris) have no such hook, so the flag
+stays false; each allow=true request from the amdgpu_dm idle state
+machine then reads the hard-min clocks, walks the pipes and logs
+"allow_idle=1" through DC_LOG_DC. On a Radeon Pro 580X driving one
+4K60 display that is one log entry every 0.2-1 s (2260 in 25 minutes
+with drm.debug=0x4).
+
+Return after the apply step when the state is unchanged, so the clock
+readout and the log entry describe a real transition. DCN sequencers
+that apply the change are unaffected.
+
+Signed-off-by: lvalen91 <lvalen91@users.noreply.github.com>
+---
+--- a/drivers/gpu/drm/amd/display/dc/core/dc.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc.c
+@@ -6694,6 +6694,14 @@
+ 		DC_LOG_DEBUG("%s: %s\n", __func__, allow ? "enabled" : "disabled");
+ 	}
+ 
++	/*
++	 * No change: the hardware sequencer has no idle optimizations (DCE)
++	 * or refused them. Without this, every commit that asks for the
++	 * current request again reads the idle clocks and logs it.
++	 */
++	if (dc->idle_optimizations_allowed != allow)
++		return;
++
+ 	// log idle clocks and sub vp pipe types at idle optimization time
+ 	if (dc->clk_mgr != NULL && dc->clk_mgr->funcs->get_hard_min_fclk)
+ 		idle_fclk_khz = dc->clk_mgr->funcs->get_hard_min_fclk(dc->clk_mgr);
+-- 
+2.47.0
