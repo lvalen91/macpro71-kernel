@@ -162,7 +162,7 @@ macpro6 is now the default; macpro5 and macpro4 stay installed as fallbacks.
 
 ## macpro12: t2 patches dd9b845 -> 210dd28 (2026-12-11)
 
-Built, not booted. Config = macpro11 apart from `LOCALVERSION`; 0 compiler warnings.
+Booted 2026-12-11 (default since). Config = macpro11 apart from `LOCALVERSION`; 0 compiler warnings. Boot 1: all boot tests below PASS (fan release tested with macpro-thermald stopped: the SMC took F0 from 977 to 524 rpm in 10 s).
 
 | Upstream change | Effect here | Action |
 |---|---|---|
