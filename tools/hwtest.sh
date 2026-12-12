@@ -8,6 +8,9 @@
 #   nvme [minutes]  fio mixed/verify/seq load on /var/tmp (100 GB files), then stall check (default 20)
 #   net <host> [s]  iperf3 to <host> both directions, then DMAR/AER deltas (default 60)
 #   poweroff        after a shutdown test boot: end of boot -1 and start of boot 0
+#   soak [hours] [host]  endurance: stress-ng + stressapptest + fio + cyclictest (+ iperf3 --bidir to <host>,
+#                   server started over ssh) at once, sensors/lockdep sampled each minute, then kernel log,
+#                   lockdep, kmemleak and bootcheck (default 4 h). Logs in /var/tmp/hwtest-soak-<time>/
 # Exit 1 if any FAIL.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -101,18 +104,23 @@ t_hotplug() {
 	journalctl -kf -n0 -o short-monotonic --no-pager | grep --line-buffered -E 'usb [0-9]+-[0-9.]+: (new|USB disconnect|Product)|AER:|xhci_hcd.*(error|fail)|thunderbolt.*(error|fail|connected)'
 }
 
+# fio_load <dir> <seconds> <json>: load from nickaroot/t2-nvme-fix (mixed sizes + crc32c verify +
+# sequential read, 80 GB of files); files only, never the block device
+fio_load() {
+	fio --directory="$1" --ioengine=io_uring --direct=1 --time_based --runtime="$2" \
+	    --name=mixed --rw=randrw --rwmixread=70 --bssplit=4k/50:16k/20:64k/20:1m/10 --iodepth=32 --size=40g \
+	    --name=verify --rw=randwrite --bs=16k --iodepth=8 --size=20g --verify=crc32c --verify_backlog=4096 --verify_fatal=1 \
+	    --name=seqread --rw=read --bs=1m --iodepth=8 --size=20g \
+	    --output-format=json --output="$3" >/dev/null   # --output: stdout also carries job header lines
+}
+
 t_nvme() {
 	need fio
 	m=${1:-20}
 	since=$(date '+%F %T')
 	d=/var/tmp/hwtest-nvme
 	mkdir -p $d
-	# load from nickaroot/t2-nvme-fix (mixed sizes + crc32c verify + sequential read); files only, never the block device
-	fio --directory=$d --ioengine=io_uring --direct=1 --time_based --runtime=$((m * 60)) \
-	    --name=mixed --rw=randrw --rwmixread=70 --bssplit=4k/50:16k/20:64k/20:1m/10 --iodepth=32 --size=40g \
-	    --name=verify --rw=randwrite --bs=16k --iodepth=8 --size=20g --verify=crc32c --verify_backlog=4096 --verify_fatal=1 \
-	    --name=seqread --rw=read --bs=1m --iodepth=8 --size=20g \
-	    --output-format=json --output=$d.json >/dev/null 2>$d.err   # --output: stdout also carries job header lines
+	fio_load $d $((m * 60)) $d.json 2>$d.err
 	rc=$?
 	rm -rf $d
 	info "max completion latency (ms): $(jq '[.jobs[] | (.read.clat_ns.max, .write.clat_ns.max)] | max / 1e6' $d.json 2>/dev/null)"
@@ -137,6 +145,112 @@ t_net() {
 	chk "03:00.0 RxErr delta" "$((r1 - r0))" 0
 }
 
+# lockdep_stats field, or "-" when lockdep is not built in
+ld() { sudo -n awk -F: -v k="$1" '$1 ~ "^ *"k"$" {gsub(/ /,"",$2); split($2,a,"["); print a[1]}' /proc/lockdep_stats 2>/dev/null || echo -; }
+
+t_soak() {
+	need stress-ng; need stressapptest; need fio; need cyclictest; need jq
+	sudo -n true || { echo "needs passwordless sudo (cyclictest, lockdep, kmemleak)"; exit 2; }
+	h=${1:-4}; host=${2:-}
+	S=$(awk -v h="$h" 'BEGIN{printf "%d", h * 3600}')
+	o=/var/tmp/hwtest-soak-$(date +%Y%m%d-%H%M%S); mkdir -p "$o"
+	since=$(date '+%F %T')
+	smc=$(grep -l '^macsmc_hwmon$' /sys/class/hwmon/hwmon*/name | head -1 | xargs -r dirname)
+	ct=$(grep -l '^coretemp$' /sys/class/hwmon/hwmon*/name | head -1 | xargs -r dirname)
+	avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)       # MB
+	# memory per tool: 1/4 of available; 1/16 on a debug kernel, where every free goes through
+	# debug objects + kmemleak and tens of GB take hours to release (issue #93)
+	div=4; [ -e /proc/lockdep_stats ] && div=16
+	L=$((S + 900))   # hard limit per workload: a stuck one must not hold the test (#93: 6 h overrun)
+	echo "== soak ${h} h ($S s), $(uname -r), logs $o"
+	r0=$(awk '/^RxErr/{print $2}' /sys/bus/pci/devices/0000:03:00.0/aer_dev_correctable)
+	# kmemleak: forget old reports, no auto-scan during the load (its scan holds kmemleak_lock against
+	# every free, #93); one manual scan at the end
+	km=; sudo -n test -e /sys/kernel/debug/kmemleak && km=/sys/kernel/debug/kmemleak
+	[ -n "$km" ] && printf 'clear\nscan=off\n' | sudo -n tee "$km" >/dev/null
+	pids=()
+	# CPU, scheduler, IPC, VM (--vm-bytes is the total across the vm workers); --verify checks results
+	timeout -k 60 $L stress-ng --cpu 16 --cpu-method all --vm 8 --vm-bytes $((avail / div))M --switch 4 --futex 4 --fork 4 \
+	    --pipe 4 --sock 2 --timer 2 --mmap 4 --verify --timeout "${S}s" --metrics-brief \
+	    --log-file "$o/stress-ng.log" >/dev/null 2>&1 & pids+=($!)
+	# memory copy/invert with data check
+	timeout -k 60 $L stressapptest -M $((avail / div)) -s "$S" -W -l "$o/stressapptest.log" >/dev/null 2>&1 & pids+=($!)
+	mkdir -p /var/tmp/hwtest-soak-fio
+	timeout -k 60 $L bash -c "$(declare -f fio_load); fio_load /var/tmp/hwtest-soak-fio $S $o/fio.json" 2>"$o/fio.err" & pids+=($!)
+	sudo -n timeout -k 60 $L cyclictest -m -p95 --smp -i 1000 -D "$S" -q --json="$o/cyclictest.json" >/dev/null 2>&1 & pids+=($!)
+	if [ -n "$host" ]; then
+		need iperf3
+		ha=$(ssh -G "$host" 2>/dev/null | awk '$1 == "hostname" {print $2}')   # ssh alias -> address
+		ssh -n -o BatchMode=yes "$host" "timeout $((S + 300)) iperf3 -s -1" >"$o/iperf3-server.log" 2>&1 & srv=$!
+		sleep 3
+		timeout -k 60 $L iperf3 -c "$ha" -t "$S" -P 4 --bidir -i 60 -J >"$o/iperf3.json" 2>&1 & pids+=($!)
+	fi
+	stop() { kill "${pids[@]}" 2>/dev/null; sudo -n pkill -x cyclictest; pkill -x stressapptest; [ -n "${srv:-}" ] && kill "$srv" 2>/dev/null; }
+	trap 'echo " interrupted"; stop' INT
+	# sampler: one line per minute
+	printf 'time\tload1\tmemavail_mb\tcpu_pkg_max_c\tgpu_edge_c\tfan_rpm\tld_deps\tld_chains\tld_lost\tdebug_locks\n' >"$o/samples.tsv"
+	end=$(( $(date +%s) + S ))
+	while [ "$(date +%s)" -lt "$end" ] && kill -0 "${pids[0]}" 2>/dev/null; do
+		pk=$(cat "$ct"/temp*_input 2>/dev/null | sort -n | tail -1)
+		ge=$(for d in /sys/class/hwmon/hwmon*; do [ "$(cat $d/name)" = amdgpu ] && echo $(( $(cat $d/temp1_input) / 1000 )); done | tr '\n' '/')
+		fan=$(cat "$smc"/fan[1-4]_input 2>/dev/null | tr '\n' '/')
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%T)" "$(cut -d' ' -f1 /proc/loadavg)" \
+		    "$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)" "$((pk / 1000))" \
+		    "${ge%/}" "${fan%/}" \
+		    "$(ld 'direct dependencies')" "$(ld 'dependency chains')" "$(ld 'dependency chain hlocks lost')" "$(ld 'debug_locks')" \
+		    >>"$o/samples.tsv"
+		sleep 60
+	done
+	wait "${pids[0]}"; rc_sng=$?
+	wait "${pids[1]}"; rc_sat=$?
+	wait "${pids[2]}"; rc_fio=$?
+	wait "${pids[3]}"
+	[ -n "$host" ] && { wait "${pids[4]}"; rc_net=$?; kill "$srv" 2>/dev/null; }
+	trap - INT
+	rm -rf /var/tmp/hwtest-soak-fio
+	echo "-- workloads"
+	chk "stress-ng exit" "$rc_sng" 0
+	chk "stress-ng failed stressors" "$(grep -cE 'failed: [1-9]|verif.*(fail|error)' "$o/stress-ng.log")" 0
+	chk "stressapptest" "$(grep -oE 'Status: [A-Z]+' "$o/stressapptest.log" | tail -1)" "Status: PASS"
+	chk "fio exit (crc32c verify)" "$rc_fio" 0
+	info "fio max completion latency (ms): $(jq '[.jobs[] | (.read.clat_ns.max, .write.clat_ns.max)] | max / 1e6' "$o/fio.json" 2>/dev/null)"
+	info "cyclictest max latency (us): $(jq '[.thread[].max] | max' "$o/cyclictest.json" 2>/dev/null), worst-CPU avg: $(jq '[.thread[].avg] | max' "$o/cyclictest.json" 2>/dev/null)"
+	if [ -n "$host" ]; then
+		chk "iperf3 exit" "$rc_net" 0
+		info "iperf3 Gbit/s tx/rx: $(jq -r '[.end.sum_sent.bits_per_second, .end.sum_received_bidir_reverse.bits_per_second] | map(. / 1e9 * 100 | floor / 100) | join("/")' "$o/iperf3.json" 2>/dev/null)"
+		info "03:00.0 RxErr delta (#12, within BER spec): $(( $(awk '/^RxErr/{print $2}' /sys/bus/pci/devices/0000:03:00.0/aer_dev_correctable) - r0 ))"
+	fi
+	echo "-- thermal (#: macpro-thermald)"
+	info "max CPU package C: $(cut -f4 "$o/samples.tsv" | tail -n +2 | sort -n | tail -1), max fan rpm: $(cut -f6 "$o/samples.tsv" | tail -n +2 | tr '/' '\n' | sort -n | tail -1)"
+	chk "macpro-thermald" "$(systemctl is-active macpro-thermald)" active
+	echo "-- kernel log since start"
+	k=$(journalctl -k --since "$since" -o cat --no-pager)
+	chk "WARNING/BUG/Oops" "$(grep -cE '^(WARNING:|BUG:|Oops)|kernel BUG at' <<<"$k")" 0
+	chk "hung task / soft lockup / RCU stall" "$(grep -cE 'blocked for more than|soft lockup|hard LOCKUP|rcu.*(stall|detected stalls)|workqueue lockup' <<<"$k")" 0
+	chk "workloads within time limit (124/137 = killed)" "$(printf '%s\n' "$rc_sng" "$rc_sat" "$rc_fio" | grep -cE '^(124|137)$')" 0
+	chk "OOM kill" "$(grep -cE 'Out of memory|oom-kill' <<<"$k")" 0
+	chk "MCE / EDAC" "$(grep -cE 'mce:|Machine check|EDAC .*(CE|UE)' <<<"$k")" 0
+	chk "thermal throttle" "$(grep -cE 'temperature above threshold|cpu clock throttled' <<<"$k")" 0
+	chk "AER / DMAR (03:00.0 correctable = #12)" "$(grep -E 'AER: (Corrected|Uncorrect|Multiple)|DMAR: \[DMA' <<<"$k" | grep -vcE 'Correctable .* from 0000:03:00\.0')" 0
+	chk "nvme timeout/reset/polled" "$(grep -cE 'nvme nvme[0-9]+: .*(timeout|resetting)|completion polled' <<<"$k")" 0
+	chk "EC/SMC timeouts" "$(grep -cE 'AE_TIME|EC: cmd .* timed out|macsmc.*timeout' <<<"$k")" 0
+	if [ "$(ld 'debug_locks')" != - ]; then
+		echo "-- debug kernel"
+		chk "lockdep debug_locks" "$(ld 'debug_locks')" 1
+		chk "lockdep hlocks lost" "$(ld 'dependency chain hlocks lost')" 0
+		info "lockdep direct deps $(ld 'direct dependencies'), chains $(ld 'dependency chains')"
+	fi
+	if [ -n "$km" ]; then
+		echo scan | sudo -n tee "$km" >/dev/null         # synchronous scan
+		sudo -n cat "$km" >"$o/kmemleak.txt"
+		echo scan=on | sudo -n tee "$km" >/dev/null
+		chk "kmemleak new objects" "$(grep -c '^unreferenced object' "$o/kmemleak.txt")" 0
+	fi
+	chk "failed units" "$(systemctl --failed --no-legend | wc -l)" 0
+	"$HERE/bootcheck.sh" >"$o/bootcheck.txt" 2>&1 || bad "bootcheck NEW: see $o/bootcheck.txt"
+	journalctl -k --since "$since" -o short-monotonic --no-pager >"$o/kernel.log"
+}
+
 t_poweroff() {
 	echo "Procedure: sudo systemctl poweroff; wait 5 min; press power. Then run this."
 	journalctl --list-boots --no-pager | tail -2
@@ -149,8 +263,8 @@ t_poweroff() {
 t=${1:-}; shift || true
 case "$t" in
 	boot) t_boot "$@" ;; bt) t_bt "$@" ;; hotplug) t_hotplug ;;
-	nvme) t_nvme "$@" ;; net) t_net "$@" ;; poweroff) t_poweroff ;;
-	*) sed -n '3,12p' "$0"; exit 2 ;;
+	nvme) t_nvme "$@" ;; net) t_net "$@" ;; poweroff) t_poweroff ;; soak) t_soak "$@" ;;
+	*) sed -n '3,15p' "$0"; exit 2 ;;
 esac
 echo "== $([ $fail = 0 ] && echo PASS || echo FAIL)"
 exit $fail
