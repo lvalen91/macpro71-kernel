@@ -34,5 +34,5 @@
 57	amdgpu [0-9a-f:.]+: Disabling VM faults because of PRT request!
 76	^\*+ \| .*This system shows unhashed kernel memory addresses
 77	^ACPI Debug:  "Writing plugin-type to Registry!"$
-78	^workqueue: (drm_fb_helper_damage_work|gc_worker \[nf_conntrack\]|rht_deferred_worker) hogged CPU for >10000us [0-9]+ times, consider switching to WQ_UNBOUND$
+78	^workqueue: (drm_fb_helper_damage_work|gc_worker \[nf_conntrack\]|rht_deferred_worker|xlog_ioend_work|xfs_inodegc_worker|xfs_reclaim_worker|mmput_async_fn|drain_vmap_area_work|delayed_vfree_work) hogged CPU for >10000us [0-9]+ times, consider switching to WQ_UNBOUND$
 79	^BUG: MAX_LOCKDEP_ENTRIES too low! \| turning off the locking correctness validator\.
