@@ -59,6 +59,16 @@ t_boot() {
 		chk "53:00.0 runtime suspended (ms)" "$(cat /sys/bus/pci/devices/0000:53:00.0/power/runtime_suspended_time)" 0
 		info "03:00.0 RxErr: $(awk '/^RxErr/{print $2}' /sys/bus/pci/devices/0000:03:00.0/aer_dev_correctable)"
 	fi
+	echo "-- SMC hwmon (#81, #88; 0142, 0144 if present)"
+	chk "Tp2h ('hex_') not registered" "$(kcount 'Tp2h\): SMC type .hex_. \(2 bytes\) not supported')" 1
+	if [ "$B" = 0 ]; then
+		h=$(grep -l '^macsmc_hwmon$' /sys/class/hwmon/hwmon*/name | head -1 | xargs -r dirname)
+		e=0; for f in "$h"/*_input; do cat "$f" >/dev/null 2>&1 || e=$((e + 1)); done
+		chk "hwmon inputs failing to read" "$e" 0
+	fi
+	echo "-- netconsole (#87)"
+	w=$(journalctl -k -b "$B" -o json --no-pager | jq -r 'select(.MESSAGE | type == "string") | select(.MESSAGE | test("not up yet, forcing it|timeout waiting for carrier")) | ._SOURCE_MONOTONIC_TIMESTAMP' | awk 'NR == 1 {a = $1} NR == 2 {printf "%d", ($1 - a) / 1000}')
+	info "carrier wait (ms): ${w:-none}; netpoll.carrier_timeout=$(cat /sys/module/netpoll/parameters/carrier_timeout 2>/dev/null)"
 	echo "-- NVMe (#13; 0118 if present)"
 	chk "completion polled" "$(kcount 'completion polled')" 0
 	chk "nvme timeout/reset" "$(kcount 'nvme nvme[0-9]+: .*(timeout|resetting controller)')" 0
@@ -145,6 +155,8 @@ t_net() {
 	chk "03:00.0 RxErr delta" "$((r1 - r0))" 0
 }
 
+# debug_objects stats field, or "-"
+od() { sudo -n awk -v k="$1" '$1 == k {print $3}' /sys/kernel/debug/debug_objects/stats 2>/dev/null | grep . || echo -; }
 # lockdep_stats field, or "-" when lockdep is not built in
 ld() { sudo -n awk -F: -v k="$1" '$1 ~ "^ *"k"$" {gsub(/ /,"",$2); split($2,a,"["); print a[1]}' /proc/lockdep_stats 2>/dev/null || echo -; }
 
@@ -168,6 +180,15 @@ t_soak() {
 	# every free, #93); one manual scan at the end
 	km=; sudo -n test -e /sys/kernel/debug/kmemleak && km=/sys/kernel/debug/kmemleak
 	[ -n "$km" ] && printf 'clear\nscan=off\n' | sudo -n tee "$km" >/dev/null
+	# tracing (#93): worst IRQs-off/preempt-off section (top-level tracer, debug builds with
+	# CONFIG_PREEMPT/IRQSOFF_TRACER) and every SIGKILL with its sender (instance "soak")
+	TR=/sys/kernel/tracing; lt=
+	if sudo -n grep -qw preemptirqsoff $TR/available_tracers; then
+		lt=preemptirqsoff
+		sudo -n sh -c "echo 0 > $TR/options/function-trace; echo 1 > $TR/options/stacktrace; echo 0 > $TR/tracing_max_latency; echo $lt > $TR/current_tracer; echo 1 > $TR/tracing_on"
+	fi
+	sudo -n sh -c "mkdir -p $TR/instances/soak && cd $TR/instances/soak && echo 'sig == 9' > events/signal/signal_generate/filter && echo 1 > events/signal/signal_generate/enable && echo 1 > tracing_on"
+	info "NVMe IRQ on CPU $(for i in /proc/irq/*/; do grep -qs nvme0q1 <(ls $i) && cat $i/effective_affinity_list; done | head -1), Ethernet IRQs on CPUs $(for i in /proc/irq/*/; do ls $i | grep -qE '^(enp3s0|eth0)' && cat $i/effective_affinity_list; done | sort -un | tr '\n' ' ')"
 	pids=()
 	# CPU, scheduler, IPC, VM (--vm-bytes is the total across the vm workers); --verify checks results
 	timeout -k 60 $L stress-ng --cpu 16 --cpu-method all --vm 8 --vm-bytes $((avail / div))M --switch 4 --futex 4 --fork 4 \
@@ -188,17 +209,17 @@ t_soak() {
 	stop() { kill "${pids[@]}" 2>/dev/null; sudo -n pkill -x cyclictest; pkill -x stressapptest; [ -n "${srv:-}" ] && kill "$srv" 2>/dev/null; }
 	trap 'echo " interrupted"; stop' INT
 	# sampler: one line per minute
-	printf 'time\tload1\tmemavail_mb\tcpu_pkg_max_c\tgpu_edge_c\tfan_rpm\tld_deps\tld_chains\tld_lost\tdebug_locks\n' >"$o/samples.tsv"
+	printf 'time\tload1\tmemavail_mb\tcpu_pkg_max_c\tgpu_edge_c\tfan_rpm\tld_deps\tld_chains\tld_lost\tdebug_locks\todebug_used\todebug_max_chain\todebug_max_checked\n' >"$o/samples.tsv"
 	end=$(( $(date +%s) + S ))
 	while [ "$(date +%s)" -lt "$end" ] && kill -0 "${pids[0]}" 2>/dev/null; do
 		pk=$(cat "$ct"/temp*_input 2>/dev/null | sort -n | tail -1)
 		ge=$(for d in /sys/class/hwmon/hwmon*; do [ "$(cat $d/name)" = amdgpu ] && echo $(( $(cat $d/temp1_input) / 1000 )); done | tr '\n' '/')
 		fan=$(cat "$smc"/fan[1-4]_input 2>/dev/null | tr '\n' '/')
-		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%T)" "$(cut -d' ' -f1 /proc/loadavg)" \
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%T)" "$(cut -d' ' -f1 /proc/loadavg)" \
 		    "$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)" "$((pk / 1000))" \
 		    "${ge%/}" "${fan%/}" \
 		    "$(ld 'direct dependencies')" "$(ld 'dependency chains')" "$(ld 'dependency chain hlocks lost')" "$(ld 'debug_locks')" \
-		    >>"$o/samples.tsv"
+		    "$(od pool_used)" "$(od max_chain)" "$(od max_checked)" >>"$o/samples.tsv"
 		sleep 60
 	done
 	wait "${pids[0]}"; rc_sng=$?
@@ -208,6 +229,12 @@ t_soak() {
 	[ -n "$host" ] && { wait "${pids[4]}"; rc_net=$?; kill "$srv" 2>/dev/null; }
 	trap - INT
 	rm -rf /var/tmp/hwtest-soak-fio
+	if [ -n "$lt" ]; then
+		sudo -n sh -c "echo 0 > $TR/tracing_on; cat $TR/trace > $o/latency-$lt.txt; echo nop > $TR/current_tracer"
+		info "longest $lt section (us): $(sudo -n cat $TR/tracing_max_latency), trace in latency-$lt.txt"
+	fi
+	sudo -n sh -c "cat $TR/instances/soak/trace > $o/sigkill.txt; rmdir $TR/instances/soak"
+	info "SIGKILLs traced: $(grep -c 'signal_generate' "$o/sigkill.txt") (sender = task column, sigkill.txt)"
 	echo "-- workloads"
 	chk "stress-ng exit" "$rc_sng" 0
 	chk "stress-ng failed stressors" "$(grep -cE 'failed: [1-9]|verif.*(fail|error)' "$o/stress-ng.log")" 0

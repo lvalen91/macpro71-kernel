@@ -1,7 +1,7 @@
-# Debug build (-macpro13dbg): merged over kernel/config by build.sh DEBUG=1.
+# Debug build (-macpro14dbg): merged over kernel/config by build.sh DEBUG=1.
 # Adds checkers that report bugs as warnings, and always-on debug output for
 # PCI and the driver core. Cmdline for the matching loader entry: debug/README.
-CONFIG_LOCALVERSION="-macpro13dbg"
+CONFIG_LOCALVERSION="-macpro14dbg"
 CONFIG_LOG_BUF_SHIFT=25
 # printk: debug messages from PCI and driver core (probe, bind, deferral)
 CONFIG_PCI_DEBUG=y
@@ -37,3 +37,9 @@ CONFIG_DEBUG_STACK_USAGE=y
 # kernel-mode FPU use (amdgpu DC, 0117)
 CONFIG_X86_DEBUG_FPU=y
 CONFIG_WQ_CPU_INTENSIVE_REPORT=y
+# latency: irqsoff / preemptoff / preemptirqsoff tracers record the longest
+# IRQs-off or preemption-off section with its stack (issue #93: 1.6 s)
+CONFIG_IRQSOFF_TRACER=y
+CONFIG_PREEMPT_TRACER=y
+# RCU stall reports include per-CPU hard/soft IRQ and CPU time counts
+CONFIG_RCU_CPU_STALL_CPUTIME=y

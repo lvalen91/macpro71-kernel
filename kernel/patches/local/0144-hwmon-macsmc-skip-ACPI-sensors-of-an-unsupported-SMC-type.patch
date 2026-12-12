@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 10:00:00 -0900
+Subject: [PATCH] hwmon: macsmc: skip ACPI sensors of an unsupported SMC type
+
+The ACPI sensor tables are matched by key name only. A key present on
+the SMC is registered whatever its data type, but
+macsmc_hwmon_read_key() decodes a fixed set of types and returns
+-EOPNOTSUPP for any other, so such a sensor fails every read.
+
+On the MacPro7,1, Tp2h ("Power Supply T2 Secondary Heatsink Raw
+Temperature") has type 'hex_' (2 bytes, raw 0xe201): not a temperature
+encoding. temp80_input returned "Operation not supported" on every read.
+
+Check the type when the key info is read and skip keys of a type
+read_key() cannot decode. Log each skipped key with its type and size,
+so a type worth decoding can be added later.
+
+Signed-off-by: lvalen91 <lvalen91@users.noreply.github.com>
+---
+--- a/drivers/hwmon/macsmc-hwmon.c
++++ b/drivers/hwmon/macsmc-hwmon.c
+@@ -1415,6 +1415,47 @@
+ 	{ "Wireless Voltage (VAPC)", SMC_KEY(VAPC) },
+ };
+ 
++/*
++ * The SMC data types macsmc_hwmon_read_key() decodes. Keep in step with its
++ * switch: a sensor of any other type would fail every read with -EOPNOTSUPP.
++ */
++static bool macsmc_hwmon_type_supported(u32 type_code)
++{
++	switch (type_code) {
++	case __SMC_KEY('f', 'l', 't', ' '):
++	case __SMC_KEY('i', 'o', 'f', 't'):
++	case __SMC_KEY('u', 'i', '8', ' '):
++	case __SMC_KEY('s', 'i', '8', ' '):
++	case __SMC_KEY('u', 'i', '1', '6'):
++	case __SMC_KEY('s', 'i', '1', '6'):
++	case __SMC_KEY('u', 'i', '3', '2'):
++	case __SMC_KEY('s', 'i', '3', '2'):
++	case __SMC_KEY('f', 'p', '2', 'e'):
++	case __SMC_KEY('f', 'p', '3', 'd'):
++	case __SMC_KEY('f', 'p', '4', 'c'):
++	case __SMC_KEY('f', 'p', '5', 'b'):
++	case __SMC_KEY('f', 'p', '6', 'a'):
++	case __SMC_KEY('f', 'p', '8', '8'):
++	case __SMC_KEY('f', 'p', 'e', '2'):
++	case __SMC_KEY('s', 'p', '1', 'e'):
++	case __SMC_KEY('s', 'p', '2', 'd'):
++	case __SMC_KEY('s', 'p', '3', 'c'):
++	case __SMC_KEY('s', 'p', '4', 'b'):
++	case __SMC_KEY('s', 'p', '5', 'a'):
++	case __SMC_KEY('s', 'p', '6', '9'):
++	case __SMC_KEY('s', 'p', '7', '8'):
++	case __SMC_KEY('s', 'p', '8', '7'):
++	case __SMC_KEY('s', 'p', '9', '6'):
++	case __SMC_KEY('s', 'p', 'a', '5'):
++	case __SMC_KEY('s', 'p', 'c', '3'):
++	case __SMC_KEY('s', 'p', 'd', '2'):
++	case __SMC_KEY('s', 'p', 'f', '0'):
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static int macsmc_hwmon_create_sensor_acpi(struct apple_smc *smc,
+ 		struct macsmc_hwmon_sensor *sensor, smc_key key, char *name, u32 attrs)
+ {
+@@ -1424,6 +1465,9 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (!macsmc_hwmon_type_supported(sensor->info.type_code))
++		return -EOPNOTSUPP;
++
+ 	sensor->macsmc_key = key;
+ 	sensor->label = name;
+ 	sensor->attrs = attrs;
+@@ -1685,11 +1729,22 @@
+ 
+ 	sensors->count = 0;
+ 	for (i = 0; i < num_descs; i++) {
+-		if (macsmc_hwmon_create_sensor_acpi(hwmon->smc,
+-						    &found[sensors->count],
+-						    descs[i].key,
+-						    descs[i].name,
+-						    attrs))
++		struct macsmc_hwmon_sensor *s = &found[sensors->count];
++		int ret;
++
++		ret = macsmc_hwmon_create_sensor_acpi(hwmon->smc, s,
++						      descs[i].key,
++						      descs[i].name,
++						      attrs);
++		if (ret == -EOPNOTSUPP) {
++			u32 t = s->info.type_code;
++
++			dev_info(hwmon->dev,
++				 "%s: SMC type '%c%c%c%c' (%u bytes) not supported, not registered\n",
++				 descs[i].name, (char)(t >> 24), (char)(t >> 16),
++				 (char)(t >> 8), (char)t, s->info.size);
++		}
++		if (ret)
+ 			continue;
+ 		sensors->count++;
+ 	}

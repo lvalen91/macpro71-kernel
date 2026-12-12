@@ -55,8 +55,10 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
     - `0141` amdgpu DC: return early when the idle optimization state is unchanged (DCE logged and re-read clocks every 0.2-1 s; #80)
     - `0142` hwmon macsmc: query each ACPI sensor key once (about 1240 -> 560 SMC transactions at probe; #81)
     - `0143` ACPI EC: no burst mode on the Mac Pro 7,1 (EC acks it but never enters it; `acpi.ec_no_burst`; #82)
+  - macpro14 (`0144`):
+    - `0144` hwmon macsmc: skip ACPI sensors of an SMC type `read_key()` cannot decode, and log them (Tp2h `hex_` failed every read; #88)
 - Config (`kernel/config`), from the Fedora t2linux 7.3.3-310 config:
-  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro13`
+  - Built-in cmdline `intel_iommu=on iommu=nopt pm_async=off no_console_suspend`; `LOCALVERSION=-macpro14`
   - `X86_NATIVE_CPU=y`, `NR_CPUS=64`, Intel CPU support only
   - Off: `SENSORS_APPLESMC`, `MACSMC_WDT`, Xen, Hyper-V, TDX (guest and host), VMware/VirtualBox guests, AMD-CPU drivers, laptop-vendor platform drivers, `SND_SOC`
   - Built in: `XFS_FS`, `AQTION` (AQC107), `NETCONSOLE`
@@ -65,13 +67,13 @@ Custom Linux kernel and fixes for the Mac Pro 7,1 (2019, T2) on Fedora 45.
   - Modules (macpro11): `APFS_FS` (read-only unless `readwrite`), `SPI_INTEL_PCI` (with `0125`), `ACPI_EC_DEBUGFS`
   - S3 debug options: see `docs/s3-debug.md`
   - Debug (macpro9+): `DEBUG_ATOMIC_SLEEP`, `DETECT_HUNG_TASK`, `WQ_WATCHDOG`, `PRINTK_CALLER`, `LOG_BUF_SHIFT=21`, IOMMU/BT/IRQ debugfs, `BRCMDBG`, `NVME_VERBOSE_ERRORS`
-- Debug build: `DEBUG=1 ./kernel/build.sh` gives `-macpro13dbg` (lockdep, DMA API debug, debug objects, kmemleak, PCI/driver-core debug output; 9901 restores the hci_bcm warnings 0116 drops). For test boots only; loader entry options in `kernel/debug/README.md`
-- Output: `kernel-7.3.8_macpro13-N.fc45.x86_64.rpm`
-- Status: macpro11 (0120-0140) was the default kernel from 2026-12-10 and stays installed as the backup. First boot: `tools/hwtest.sh boot` all pass; per-fix tests in progress. macpro12 (t2 `210dd28` rebase, no new local patches) built 2026-12-11 (`kernel-7.3.8_macpro12-1.fc45.x86_64.rpm`, 0 compiler warnings, config = macpro11 apart from `LOCALVERSION`), installed 2026-12-11 and set as the default kernel the same day. The #55 A one-shot entry (macpro11 + `amdgpu.dcdebugmask=0x400000`) was booted and then removed. macpro12 boot 1 (2026-12-11): `tools/bootcheck.sh` NEW 0, `tools/hwtest.sh boot` all pass; RTC uses `CLKL`, `hwclock` x20 OK; hwmon has all macpro11 labels plus 18 `GPU 1` (`TJxx`) and `PG2R`; fan writes in range accepted, above max -EINVAL, 0 releases to the SMC; `plimit` present; no "Notification lost"; boot time same as macpro11. Checks: `tools/bootcheck.sh`, `tools/hwtest.sh boot`. Results and USB-C port map in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming) macpro13 = macpro12 + `0141`-`0143` (duplicate work removed, #80-#82). Debug build `macpro13dbg` installed 2026-12-11 and is the default kernel; macpro11 is the only fallback (macpro12, macpro12dbg removed). macpro13dbg boot 1: `tools/bootcheck.sh` NEW 0, `tools/hwtest.sh boot` all pass except the 3 hci_bcm GPIO warnings 9901 restores; #79-#84 verified (issues.md).
+- Debug build: `DEBUG=1 ./kernel/build.sh` gives `-macpro14dbg` (lockdep, DMA API debug, debug objects, kmemleak, PCI/driver-core debug output; 9901 restores the hci_bcm warnings 0116 drops). For test boots only; loader entry options in `kernel/debug/README.md`
+- Output: `kernel-7.3.8_macpro14-N.fc45.x86_64.rpm`
+- Status: macpro11 (0120-0140) was the default kernel from 2026-12-10 and stays installed as the backup. First boot: `tools/hwtest.sh boot` all pass; per-fix tests in progress. macpro12 (t2 `210dd28` rebase, no new local patches) built 2026-12-11 (`kernel-7.3.8_macpro12-1.fc45.x86_64.rpm`, 0 compiler warnings, config = macpro11 apart from `LOCALVERSION`), installed 2026-12-11 and set as the default kernel the same day. The #55 A one-shot entry (macpro11 + `amdgpu.dcdebugmask=0x400000`) was booted and then removed. macpro12 boot 1 (2026-12-11): `tools/bootcheck.sh` NEW 0, `tools/hwtest.sh boot` all pass; RTC uses `CLKL`, `hwclock` x20 OK; hwmon has all macpro11 labels plus 18 `GPU 1` (`TJxx`) and `PG2R`; fan writes in range accepted, above max -EINVAL, 0 releases to the SMC; `plimit` present; no "Notification lost"; boot time same as macpro11. Checks: `tools/bootcheck.sh`, `tools/hwtest.sh boot`. Results and USB-C port map in `docs/research.md`. `netconsole=` must name the NIC by MAC (built-in netconsole starts before interface renaming) macpro13 = macpro12 + `0141`-`0143` (duplicate work removed, #80-#82). Debug build `macpro13dbg` installed 2026-12-11 and is the default kernel; macpro11 is the only fallback (macpro12, macpro12dbg removed). macpro13dbg boot 1: `tools/bootcheck.sh` NEW 0, `tools/hwtest.sh boot` all pass except the 3 hci_bcm GPIO warnings 9901 restores; #79-#84 verified (issues.md). macpro14 = macpro13 + `0144` (#88); debug build `macpro14dbg` adds 9902 (#93), latency tracers and `netpoll.carrier_timeout=0` in its entry (#87).
 
 ```
 ./kernel/build.sh
-sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro13-*.rpm
+sudo dnf install build/linux-7.3.8/rpmbuild/RPMS/x86_64/kernel-7.3.8_macpro14-*.rpm
 ```
 
 Check before rebooting: the kernel has `iommu=nopt` built in (`grep CONFIG_CMDLINE= /boot/config-*`) or the loader entry has it, the entry has no `iommu=pt`, and the initramfs contains what the root needs. The build uses `-march=native`: build on the machine that runs it.

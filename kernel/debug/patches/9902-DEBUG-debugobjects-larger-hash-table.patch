@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 10:00:00 -0900
+Subject: [PATCH] DEBUG BUILD ONLY: debugobjects: 2^20 hash buckets instead of
+ 2^14
+
+Not for the default kernel (DEBUG_OBJECTS is off there). Issue #93: under
+hwtest.sh soak on macpro13dbg (48 CPUs, 235 GB) debugobjects tracked up to
+54.7 M objects in 16384 buckets: max_chain 4157, max_checked 4253267.
+__debug_check_no_obj_freed() walks the bucket of every page of a freed
+range under the bucket's raw spinlock with IRQs off, so frees from softirq
+context ran for milliseconds; RCU callbacks fell behind (each queued
+rcu_head is itself a tracked object), rcu_barrier() waited for hours and
+cyclictest saw 1.6 s.
+
+2^20 buckets cut the expected chain length 64x. Cost: about 70 MB of .bss
+with lockdep (raw_spinlock_t with dep_map per bucket).
+
+---
+--- a/lib/debugobjects.c
++++ b/lib/debugobjects.c
+@@ -19,7 +19,7 @@
+ #include <linux/slab.h>
+ #include <linux/static_key.h>
+ 
+-#define ODEBUG_HASH_BITS	14
++#define ODEBUG_HASH_BITS	20
+ #define ODEBUG_HASH_SIZE	(1 << ODEBUG_HASH_BITS)
+ 
+ /* Must be power of two */
