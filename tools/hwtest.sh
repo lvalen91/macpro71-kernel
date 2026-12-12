@@ -179,7 +179,12 @@ t_soak() {
 	# kmemleak: forget old reports, no auto-scan during the load (its scan holds kmemleak_lock against
 	# every free, #93); one manual scan at the end
 	km=; sudo -n test -e /sys/kernel/debug/kmemleak && km=/sys/kernel/debug/kmemleak
-	[ -n "$km" ] && printf 'clear\nscan=off\n' | sudo -n tee "$km" >/dev/null
+	# kmemleak_write() reads one command per write(): send each command in its own write
+	if [ -n "$km" ]; then
+		sudo -n sh -c "echo scan=off > $km" || bad "kmemleak scan=off"
+		pgrep -x kmemleak >/dev/null && bad "kmemleak scan thread still running"
+		sudo -n sh -c "echo clear > $km"
+	fi
 	# tracing (#93): worst IRQs-off/preempt-off section (top-level tracer, debug builds with
 	# CONFIG_PREEMPT/IRQSOFF_TRACER) and every SIGKILL with its sender (instance "soak")
 	TR=/sys/kernel/tracing; lt=
