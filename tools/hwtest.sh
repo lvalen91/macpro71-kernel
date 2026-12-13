@@ -155,10 +155,15 @@ t_net() {
 	chk "03:00.0 RxErr delta" "$((r1 - r0))" 0
 }
 
-# debug_objects stats field, or "-"
-od() { sudo -n awk -v k="$1" '$1 == k {print $3}' /sys/kernel/debug/debug_objects/stats 2>/dev/null | grep . || echo -; }
-# lockdep_stats field, or "-" when lockdep is not built in
-ld() { sudo -n awk -F: -v k="$1" '$1 ~ "^ *"k"$" {gsub(/ /,"",$2); split($2,a,"["); print a[1]}' /proc/lockdep_stats 2>/dev/null || echo -; }
+# root-only stats in one sudo call, into $P: each sudo opens a logind/pam session, and
+# 7 calls a minute gave about 3000 journal lines in a 4 h soak
+pstats() { P=$(sudo -n sh -c 'cat /proc/lockdep_stats; echo "== odebug"; cat /sys/kernel/debug/debug_objects/stats; echo "== lat"; cat /sys/kernel/tracing/tracing_max_latency' 2>/dev/null); }
+# lockdep_stats field from $P, or "-" when lockdep is not built in
+ld() { awk -F: -v k="$1" '/^== /{exit} $1 ~ "^ *"k"$" {gsub(/ /,"",$2); split($2,a,"["); print a[1]}' <<<"$P" | grep . || echo -; }
+# debug_objects stats field from $P, or "-"
+od() { awk -v k="$1" '/^== odebug/{f=1;next} /^== /{f=0} f && $1 == k {print $3}' <<<"$P" | grep . || echo -; }
+# longest traced IRQs-off/preempt-off section so far (us) from $P, or "-"
+lat() { awk '/^== lat/{if ((getline l) > 0) print l; exit}' <<<"$P" | grep . || echo -; }
 
 t_soak() {
 	need stress-ng; need stressapptest; need fio; need cyclictest; need jq
@@ -214,17 +219,18 @@ t_soak() {
 	stop() { kill "${pids[@]}" 2>/dev/null; sudo -n pkill -x cyclictest; pkill -x stressapptest; [ -n "${srv:-}" ] && kill "$srv" 2>/dev/null; }
 	trap 'echo " interrupted"; stop' INT
 	# sampler: one line per minute
-	printf 'time\tload1\tmemavail_mb\tcpu_pkg_max_c\tgpu_edge_c\tfan_rpm\tld_deps\tld_chains\tld_lost\tdebug_locks\todebug_used\todebug_max_chain\todebug_max_checked\n' >"$o/samples.tsv"
+	printf 'time\tload1\tmemavail_mb\tcpu_pkg_max_c\tgpu_edge_c\tfan_rpm\tld_deps\tld_chains\tld_lost\tdebug_locks\todebug_used\todebug_max_chain\todebug_max_checked\tmax_lat_us\n' >"$o/samples.tsv"
 	end=$(( $(date +%s) + S ))
 	while [ "$(date +%s)" -lt "$end" ] && kill -0 "${pids[0]}" 2>/dev/null; do
 		pk=$(cat "$ct"/temp*_input 2>/dev/null | sort -n | tail -1)
 		ge=$(for d in /sys/class/hwmon/hwmon*; do [ "$(cat $d/name)" = amdgpu ] && echo $(( $(cat $d/temp1_input) / 1000 )); done | tr '\n' '/')
 		fan=$(cat "$smc"/fan[1-4]_input 2>/dev/null | tr '\n' '/')
-		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%T)" "$(cut -d' ' -f1 /proc/loadavg)" \
+		pstats
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%T)" "$(cut -d' ' -f1 /proc/loadavg)" \
 		    "$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)" "$((pk / 1000))" \
 		    "${ge%/}" "${fan%/}" \
 		    "$(ld 'direct dependencies')" "$(ld 'dependency chains')" "$(ld 'dependency chain hlocks lost')" "$(ld 'debug_locks')" \
-		    "$(od pool_used)" "$(od max_chain)" "$(od max_checked)" >>"$o/samples.tsv"
+		    "$(od pool_used)" "$(od max_chain)" "$(od max_checked)" "$(lat)" >>"$o/samples.tsv"
 		sleep 60
 	done
 	wait "${pids[0]}"; rc_sng=$?
@@ -266,6 +272,7 @@ t_soak() {
 	chk "AER / DMAR (03:00.0 correctable = #12)" "$(grep -E 'AER: (Corrected|Uncorrect|Multiple)|DMAR: \[DMA' <<<"$k" | grep -vcE 'Correctable .* from 0000:03:00\.0')" 0
 	chk "nvme timeout/reset/polled" "$(grep -cE 'nvme nvme[0-9]+: .*(timeout|resetting)|completion polled' <<<"$k")" 0
 	chk "EC/SMC timeouts" "$(grep -cE 'AE_TIME|EC: cmd .* timed out|macsmc.*timeout' <<<"$k")" 0
+	pstats
 	if [ "$(ld 'debug_locks')" != - ]; then
 		echo "-- debug kernel"
 		chk "lockdep debug_locks" "$(ld 'debug_locks')" 1

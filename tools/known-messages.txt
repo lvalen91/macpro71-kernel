@@ -8,7 +8,7 @@
 1	ACPI Error: Aborting method .* due to previous error \(AE_TIME\)
 1	ACPI: EC: cmd 0x[0-9a-f]+ timed out: EC_SC=
 11	DMAR: (DRHD: handling fault status|\[DMA (Read|Write)[^]]*\] Request device \[(0000:)?03:00\.0\])
-12	atlantic 0000:03:00\.0: (PCIe Bus Error: severity=Correctable|  device \[1d6a:|  \[ ?0\] RxErr)
+12	atlantic 0000:03:00\.0: (PCIe Bus Error: severity=Correctable|  device \[1d6a:|  \[ ?0\] RxErr|  \[ ?6\] BadTLP)
 13	nvme nvme[0-9]+: .*completion polled
 15	amdgpu: Failed to populate edc leakage registers
 16	CPA detected W\^X violation

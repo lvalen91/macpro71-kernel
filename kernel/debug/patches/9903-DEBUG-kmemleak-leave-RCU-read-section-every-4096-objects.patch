@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lvalen91 <lvalen91@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 16:00:00 -0900
+Subject: [PATCH] DEBUG BUILD ONLY: kmemleak: leave the RCU read-side section
+ every 4096 objects
+
+Not for the default kernel (DEBUG_KMEMLEAK is off there). Issue #93: under
+hwtest.sh soak on macpro14dbg (48 CPUs, 235 GB, load 120) every automatic
+scan stalled RCU for 65-260 s: "rcu_preempt detected stalls ...
+P434/1:b..l", P434 = kmemleak in __kmemleak_scan(), 83 M callbacks queued.
+Tasks that wait for a grace period while they hold rtnl_mutex or
+cgroup_mutex (systemd, NetworkManager, sshd) hung for more than 245 s.
+
+The object_list walks leave the RCU read-side section only when
+need_resched() is set. With full or lazy preemption the scan thread is
+preempted at raw_spin_unlock_irq() (all four stall stacks show
+preempt_schedule there) and need_resched() is clear when it runs again, so
+one read-side section covers the whole list (35.5 M objects). The thread
+has nice 10, so the walk takes minutes under load.
+
+Leave the section every 4096 objects as well, through the existing
+kmemleak_cond_resched(). kmemleak_clear() had no exit point at all: add the
+same check there (it runs under scan_mutex, like the scan). Mainline
+v7.4-rc6 still has the need_resched()-only checks.
+
+---
+--- a/mm/kmemleak.c
++++ b/mm/kmemleak.c
+@@ -1693,6 +1693,24 @@
+ }
+ 
+ /*
++ * Leave the RCU read-side section of an object_list walk every
++ * KMEMLEAK_RCU_BATCH objects, not only when need_resched() is set. With full
++ * or lazy preemption the walk is preempted at raw_spin_unlock_irq(), and
++ * need_resched() is clear again when the task runs, so the check alone can
++ * keep one read-side section open for the whole list (tens of millions of
++ * objects) and stall RCU grace periods for minutes.
++ */
++#define KMEMLEAK_RCU_BATCH	4096
++
++static bool kmemleak_need_resched(unsigned int *nr)
++{
++	if (++*nr < KMEMLEAK_RCU_BATCH && !need_resched())
++		return false;
++	*nr = 0;
++	return true;
++}
++
++/*
+  * Conditionally call resched() in an object iteration loop while making sure
+  * that the given object won't go away without RCU read lock by performing a
+  * get_object() if necessaary.
+@@ -1863,6 +1881,7 @@
+ static int __kmemleak_scan(bool full)
+ {
+ 	struct kmemleak_object *object;
++	unsigned int nr = 0;
+ 	struct zone *zone;
+ 	int __maybe_unused i;
+ 	int stop = 0;
+@@ -1909,7 +1928,7 @@
+ 
+ 		raw_spin_unlock_irq(&object->lock);
+ 
+-		if (need_resched())
++		if (kmemleak_need_resched(&nr))
+ 			kmemleak_cond_resched(object);
+ 	}
+ 	rcu_read_unlock();
+@@ -1981,7 +2000,7 @@
+ 	 */
+ 	rcu_read_lock();
+ 	list_for_each_entry_rcu(object, &object_list, object_list) {
+-		if (need_resched())
++		if (kmemleak_need_resched(&nr))
+ 			kmemleak_cond_resched(object);
+ 
+ 		/*
+@@ -2042,6 +2061,7 @@
+ static void kmemleak_scan(void)
+ {
+ 	struct kmemleak_object *object;
++	unsigned int nr = 0;
+ 	struct xarray dedup;
+ 	int new_leaks = 0;
+ 
+@@ -2081,7 +2101,7 @@
+ 		depot_stack_handle_t trace_handle;
+ 		bool dedup_print;
+ 
+-		if (need_resched())
++		if (kmemleak_need_resched(&nr))
+ 			kmemleak_cond_resched(object);
+ 
+ 		/*
+@@ -2333,6 +2353,7 @@
+ static void kmemleak_clear(void)
+ {
+ 	struct kmemleak_object *object;
++	unsigned int nr = 0;
+ 
+ 	rcu_read_lock();
+ 	list_for_each_entry_rcu(object, &object_list, object_list) {
+@@ -2341,6 +2362,10 @@
+ 		    unreferenced_object(object))
+ 			__paint_it(object, KMEMLEAK_GREY);
+ 		raw_spin_unlock_irq(&object->lock);
++
++		/* scan_mutex held: kmemleak_cond_resched() may be used */
++		if (kmemleak_need_resched(&nr))
++			kmemleak_cond_resched(object);
+ 	}
+ 	rcu_read_unlock();
+ 

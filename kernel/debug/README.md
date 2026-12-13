@@ -1,11 +1,12 @@
-# Debug build (-macpro14dbg)
+# Debug build (-macpro15dbg)
 
-`DEBUG=1 ./build.sh [workdir]` builds `kernel-7.3.8_macpro14dbg`: the normal patch series and config, plus
+`DEBUG=1 ./build.sh [workdir]` builds `kernel-7.3.8_macpro15dbg`: the normal patch series and config, plus
 
 - `config.fragment`: lockdep, DMA API debug, debug objects, kmemleak, DEBUG_VM/SG/NOTIFIERS/MISC, X86_DEBUG_FPU, always-on `pr_debug` for PCI and the driver core, 32 MiB log buffer. Slower than the default kernel; for test boots, not daily use.
 - `patches/9901`: prints the three hci_bcm warnings that 0116 drops on Apple (expected; see issues.md #21-24).
 - `patches/9902`: debugobjects hash 2^20 buckets instead of 2^14 (issue #93: chains of 4157 under load stalled the box).
-- `config.fragment` also enables the irqsoff/preempt latency tracers and RCU stall CPU-time reports (#93).
+- `patches/9903`: kmemleak leaves the RCU read-side section every 4096 objects, not only on `need_resched()` (issue #93: each scan stalled RCU for 65-260 s under load).
+- `config.fragment` also enables the irqsoff/preempt latency tracers, RCU stall CPU-time reports and RCU priority boost (#93). The tracers add about 4 s to early boot; remove them after the macpro15dbg soak.
 
 Loader entry options (after root/ro/netconsole):
 

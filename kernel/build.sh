@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 lvalen91
 # Build the MacPro7,1 kernel RPM. Usage: [DEBUG=1] ./build.sh [workdir]
-# DEBUG=1: also apply debug/patches and merge debug/config.fragment (-macpro14dbg)
+# DEBUG=1: also apply debug/patches and merge debug/config.fragment (-macpro15dbg)
 # Needs: rpm-build bc flex bison dwarves elfutils-libelf-devel elfutils-devel
 #        openssl-devel ncurses-devel perl zstd ccache
 set -euo pipefail
@@ -23,8 +23,8 @@ if [ "${DEBUG:-0}" = 1 ]; then
 fi
 make olddefconfig
 if [ "${DEBUG:-0}" = 1 ]; then
-  # fail if olddefconfig dropped a requested option
-  grep -E '^CONFIG_' "$HERE/debug/config.fragment" | while read -r l; do
+  # fail if olddefconfig dropped a requested option (set or "is not set")
+  grep -E '^(CONFIG_|# CONFIG_[A-Z0-9_]+ is not set$)' "$HERE/debug/config.fragment" | while read -r l; do
     grep -qxF "$l" .config || { echo "debug option not set: $l" >&2; exit 1; }
   done
 fi

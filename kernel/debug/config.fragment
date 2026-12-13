@@ -1,7 +1,7 @@
-# Debug build (-macpro14dbg): merged over kernel/config by build.sh DEBUG=1.
+# Debug build (-macpro15dbg): merged over kernel/config by build.sh DEBUG=1.
 # Adds checkers that report bugs as warnings, and always-on debug output for
 # PCI and the driver core. Cmdline for the matching loader entry: debug/README.
-CONFIG_LOCALVERSION="-macpro14dbg"
+CONFIG_LOCALVERSION="-macpro15dbg"
 CONFIG_LOG_BUF_SHIFT=25
 # printk: debug messages from PCI and driver core (probe, bind, deferral)
 CONFIG_PCI_DEBUG=y
@@ -43,3 +43,11 @@ CONFIG_IRQSOFF_TRACER=y
 CONFIG_PREEMPT_TRACER=y
 # RCU stall reports include per-CPU hard/soft IRQ and CPU time counts
 CONFIG_RCU_CPU_STALL_CPUTIME=y
+# RCU priority boost: a reader preempted inside an RCU read-side section
+# (kmemleak scan at nice 10, load 120) gets RT priority after 500 ms, so it
+# cannot hold a grace period for minutes (#93). RCU_BOOST needs RCU_EXPERT.
+CONFIG_RCU_EXPERT=y
+CONFIG_RCU_BOOST=y
+# RCU_EXPERT would also set this (x86 default y) and drop the Tasks Trace
+# read-side barriers; keep the non-expert behaviour
+# CONFIG_TASKS_TRACE_RCU_NO_MB is not set
